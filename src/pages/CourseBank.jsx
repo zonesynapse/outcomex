@@ -208,6 +208,26 @@ export default function CreateCourse() {
       } else {
         courseKey = `${progKey}_${sanitizedDept}_${regKey}_${sanitizedCode}`;
       }
+      const mappedCos = coDefs.map((c, i) => ({
+        id: `CO${i + 1}`,
+        description: c || "",
+        content: (coContents[i] || ""),
+        domain: (coDomains[i] || ""),
+        level: (coLevels[i] || "")
+      }));
+      const hasNonEmptyCo = mappedCos.some(
+        item => String(item.description || "").trim() !== "" || String(item.content || "").trim() !== ""
+      );
+
+      let preservedCo = mappedCos;
+      if (!hasNonEmptyCo) {
+        const existingSnap = await getDoc(doc(db, 'courses', courseKey));
+        const existingCo = existingSnap.exists() ? existingSnap.data()?.co : null;
+        if (Array.isArray(existingCo) && existingCo.length > 0) {
+          preservedCo = existingCo;
+        }
+      }
+
       const payload = {
         code: courseCode.trim(),
         name: courseName.trim(),
@@ -221,10 +241,10 @@ export default function CreateCourse() {
         regulation,
         programme: progKey,
         department: deptKey,
-        co: coDefs.map((c, i) => ({ id: `CO${i + 1}`, description: c || "", content: (coContents[i] || ""), domain: (coDomains[i] || ""), level: (coLevels[i] || "") }))
+        co: preservedCo
       };
 
-      await setDoc(doc(db, 'courses', courseKey), payload); // Firestore subcollection path
+      await setDoc(doc(db, 'courses', courseKey), payload, { merge: true }); // Preserve existing fields & COs
 
       setMessage("Course saved successfully.");
       setSelectedExistingCourseKey(`${deptKey}:${courseKey}`);
@@ -270,6 +290,52 @@ export default function CreateCourse() {
       setReplaceResult("Preview failed: " + e.message);
     }
     setReplaceScanning(false);
+  };
+
+  const handleRecoverAllLegacy = async () => {
+    setReplaceRunning(true);
+    setReplaceResult("");
+    try {
+      const snap = await getDocs(collection(db, "courses"));
+      const pairMap = new Map();
+      const addPair = (oldC, newC) => {
+        const o = String(oldC || "").trim().toUpperCase();
+        const n = String(newC || "").trim().toUpperCase();
+        if (o && n && o !== n) pairMap.set(`${o}->${n}`, { oldCode: o, newCode: n });
+      };
+      // Known orphaned pairs where historical data remained on old code
+      addPair("MA25C05", "MA25C11");
+      addPair("EE25C04", "EE25C10");
+      addPair("MA25C03", "MA25C09");
+      addPair("CS342", "CCS342");
+
+      snap.forEach((d) => {
+        const data = d.data() || {};
+        const newC = data.code;
+        if (Array.isArray(data.legacy_codes)) {
+          data.legacy_codes.forEach((oldC) => addPair(oldC, newC));
+        }
+      });
+
+      const pairs = Array.from(pairMap.values());
+      let idx = 0;
+      for (const p of pairs) {
+        idx++;
+        await replaceCourseCode(p.oldCode, p.newCode, {
+          onProgress: (step, total, msg) =>
+            setReplaceProgress({
+              step: ((idx - 1) * total) + step,
+              total: pairs.length * total,
+              msg: `[${idx}/${pairs.length} ${p.oldCode} → ${p.newCode}] ${msg}`
+            })
+        });
+      }
+      setReplaceResult(`Success! Recovered marks, question papers, CO attainment & CO-PO mappings for ${pairs.length} course code replacements.`);
+      setReplaceProgress({ step: 0, total: 0, msg: "" });
+    } catch (e) {
+      setReplaceResult("Recovery failed: " + e.message);
+    }
+    setReplaceRunning(false);
   };
 
   const handleReplaceExecute = async () => {
@@ -835,13 +901,21 @@ export default function CreateCourse() {
 
               <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 text-xs text-blue-800 leading-relaxed">
                 <strong>What happens:</strong> The Course Bank record is renamed to the new code, CO configuration is
-                copied (the old one is kept so existing question papers keep resolving), faculty subject assignments,
-                course enrolments and QP setter schedules are updated to the new code. Past records (marks, attendance,
-                generated question papers, syllabus) <strong>keep the old code</strong> and remain fully valid — nothing
-                historical is deleted.
+                copied, and all linked records — faculty subject assignments, course enrolments, QP setter schedules,
+                <strong>marks</strong>, <strong>generated question papers</strong>, <strong>CO attainment</strong>,
+                <strong>CO-PO mappings</strong>, <strong>attendance</strong>, and <strong>syllabus</strong> — are
+                migrated to the new code with zero data loss.
               </div>
 
-              <div className="flex justify-end gap-3">
+              <div className="flex flex-wrap justify-between items-center gap-3">
+                <button
+                  type="button"
+                  disabled={replaceScanning || replaceRunning}
+                  onClick={handleRecoverAllLegacy}
+                  className="px-4 py-2 rounded-lg font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition-all disabled:opacity-50 text-xs"
+                >
+                  Recover All Past Replaced Courses
+                </button>
                 <button
                   type="button"
                   disabled={replaceScanning || replaceRunning}

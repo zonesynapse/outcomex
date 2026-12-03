@@ -195,7 +195,10 @@ export async function scanCourseCodeUsage(oldCode) {
     try {
       const subSnap = await getDocs(query(collectionGroup(db, 'exams')));
       subSnap.forEach(d => {
-        if ((d.id || '').split('_').some(p => norm(p) === oldNorm)) subDocs.push({ id: d.ref.path });
+        const parentId = d.ref.parent?.parent?.id || '';
+        if ((d.id || '').split('_').some(p => norm(p) === oldNorm) || parentId.split('_').some(p => norm(p) === oldNorm)) {
+          subDocs.push({ id: d.ref.path });
+        }
       });
     } catch (e) { /* ignore */ }
     return { docCount: docs.length + subDocs.length, fieldCount: docs.length + subDocs.length, docs: [...docs, ...subDocs] };
@@ -333,12 +336,13 @@ export async function scanCourseCodeUsage(oldCode) {
 //  8. timetable_allocations: update "CODE|span" strings inside subjectAllocation.
 //  9. attendance: copy doc to new key with new subject code, delete old.
 //  10. Notifications: update subject references.
-//  Historical records (marks, generated_qps, co_attainment,
-//  mapping_summary) are intentionally NOT rewritten - they keep the old code
-//  and remain queryable & resolvable via legacy alias lookups.
+//  11. marks: copy doc to new key, update _meta subject references, delete old.
+//  12. generated_qps: copy doc to new key, update nested QP subject fields, delete old.
+//  13. co_attainment: copy root + exams subcollection docs to new parent key, delete old.
+//  14. mapping_summary: copy doc to new key, update subject fields, delete old.
 export async function replaceCourseCode(oldCode, newCode, opts = {}) {
   const { onProgress = () => {}, batchSize = 400 } = opts;
-  const total = 11;
+  const total = 15;
   let step = 0;
   const bump = (msg) => onProgress(++step, total, msg);
 
@@ -606,6 +610,138 @@ export async function replaceCourseCode(oldCode, newCode, opts = {}) {
       await setDoc(doc(db, 'attendance', newId), newData);
       if (newId !== t.id) {
         try { await deleteDoc(doc(db, 'attendance', t.id)); } catch (e) { /* best effort */ }
+      }
+    }
+  }
+
+  // Helper to replace exact segment in underscore-delimited doc IDs
+  const replaceIdToken = (id, oCode, nCode) => {
+    const oNorm = norm(oCode);
+    return String(id).split('_').map(p => (norm(p) === oNorm ? sanitizeKey(nCode) : p)).join('_');
+  };
+
+  // Helper to deep-clone and update subject code references in a payload
+  const rewriteCodeInPayload = (obj, oCode, nCode) => {
+    if (!obj || typeof obj !== 'object') return obj;
+    if (Array.isArray(obj)) return obj.map(item => rewriteCodeInPayload(item, oCode, nCode));
+    const oNorm = norm(oCode);
+    const out = {};
+    Object.entries(obj).forEach(([k, v]) => {
+      if (['subject', 'subject_code', 'subjectCode', 'code', 'courseCode', 'course_code'].includes(k) && typeof v === 'string') {
+        if (norm(v) === oNorm) {
+          out[k] = nCode;
+        } else if (new RegExp(`\\b${oCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(v)) {
+          out[k] = v.replace(new RegExp(`\\b${oCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'), nCode);
+        } else {
+          out[k] = v;
+        }
+      } else if (k === 'compositeKey' && typeof v === 'string') {
+        out[k] = replaceIdToken(v, oCode, nCode);
+      } else if (v && typeof v === 'object') {
+        out[k] = rewriteCodeInPayload(v, oCode, nCode);
+      } else {
+        out[k] = v;
+      }
+    });
+    return out;
+  };
+
+  // 10. marks ---------------------------------------------------------------
+  bump('Migrating marks records to new course code...');
+  {
+    const snap = await getDocs(collection(db, 'marks'));
+    const oldNorm = norm(oldCode);
+    const targets = [];
+    snap.forEach(d => {
+      const data = d.data() || {};
+      const idHas = d.id.split('_').some(p => norm(p) === oldNorm);
+      const metaHas = norm(data._meta?.subject) === oldNorm || norm(data._meta?.subjectCode) === oldNorm;
+      if (idHas || metaHas) targets.push({ id: d.id, data });
+    });
+    for (const t of targets) {
+      const newId = replaceIdToken(t.id, oldCode, newCode);
+      const nextData = rewriteCodeInPayload(t.data, oldCode, newCode);
+      await setDoc(doc(db, 'marks', newId), nextData, { merge: true });
+      if (newId !== t.id) {
+        try { await deleteDoc(doc(db, 'marks', t.id)); } catch (e) { /* best effort */ }
+      }
+    }
+  }
+
+  // 11. generated_qps -------------------------------------------------------
+  bump('Migrating generated question papers to new course code...');
+  {
+    const snap = await getDocs(collection(db, 'generated_qps'));
+    const oldNorm = norm(oldCode);
+    const targets = [];
+    snap.forEach(d => {
+      const data = d.data() || {};
+      const idHas = d.id.split(/[_.]/).some(p => norm(p) === oldNorm);
+      const fieldHas = norm(data.subject_code) === oldNorm || norm(data.subjectCode) === oldNorm || norm(data.subject) === oldNorm;
+      const nestedHas = Object.values(data).some(v => v && typeof v === 'object' && (norm(v.subject_code) === oldNorm || norm(v.subjectCode) === oldNorm || norm(v.subject) === oldNorm));
+      if (idHas || fieldHas || nestedHas) targets.push({ id: d.id, data });
+    });
+    for (const t of targets) {
+      const newId = replaceIdToken(t.id, oldCode, newCode);
+      const nextData = rewriteCodeInPayload(t.data, oldCode, newCode);
+      await setDoc(doc(db, 'generated_qps', newId), nextData, { merge: true });
+      if (newId !== t.id) {
+        try { await deleteDoc(doc(db, 'generated_qps', t.id)); } catch (e) { /* best effort */ }
+      }
+    }
+  }
+
+  // 12. co_attainment (root docs + exams subcollection) ---------------------
+  bump('Migrating CO attainment records to new course code...');
+  {
+    const oldNorm = norm(oldCode);
+    const snap = await getDocs(collection(db, 'co_attainment'));
+    const rootTargets = [];
+    snap.forEach(d => {
+      if (d.id.split('_').some(p => norm(p) === oldNorm)) rootTargets.push({ id: d.id, data: d.data() });
+    });
+    for (const t of rootTargets) {
+      const newId = replaceIdToken(t.id, oldCode, newCode);
+      const nextData = rewriteCodeInPayload(t.data, oldCode, newCode);
+      await setDoc(doc(db, 'co_attainment', newId), nextData, { merge: true });
+      if (newId !== t.id) {
+        try { await deleteDoc(doc(db, 'co_attainment', t.id)); } catch (e) { /* best effort */ }
+      }
+    }
+    try {
+      const subSnap = await getDocs(query(collectionGroup(db, 'exams')));
+      for (const d of subSnap.docs) {
+        const parentId = d.ref.parent?.parent?.id || '';
+        const isCoAttainmentExam = d.ref.path.startsWith('co_attainment/');
+        if (!isCoAttainmentExam) continue;
+        if (parentId.split('_').some(p => norm(p) === oldNorm) || d.id.split('_').some(p => norm(p) === oldNorm)) {
+          const newParentId = replaceIdToken(parentId, oldCode, newCode);
+          const newExamId = replaceIdToken(d.id, oldCode, newCode);
+          const nextData = rewriteCodeInPayload(d.data(), oldCode, newCode);
+          await setDoc(doc(db, 'co_attainment', newParentId, 'exams', newExamId), nextData, { merge: true });
+          if (newParentId !== parentId || newExamId !== d.id) {
+            try { await deleteDoc(d.ref); } catch (e) { /* best effort */ }
+          }
+        }
+      }
+    } catch (e) { /* ignore collectionGroup errors */ }
+  }
+
+  // 13. mapping_summary (CO-PO mapping) -------------------------------------
+  bump('Migrating CO-PO mapping summaries to new course code...');
+  {
+    const oldNorm = norm(oldCode);
+    const snap = await getDocs(collection(db, 'mapping_summary'));
+    const targets = [];
+    snap.forEach(d => {
+      if (d.id.split('_').some(p => norm(p) === oldNorm)) targets.push({ id: d.id, data: d.data() });
+    });
+    for (const t of targets) {
+      const newId = replaceIdToken(t.id, oldCode, newCode);
+      const nextData = rewriteCodeInPayload(t.data, oldCode, newCode);
+      await setDoc(doc(db, 'mapping_summary', newId), nextData, { merge: true });
+      if (newId !== t.id) {
+        try { await deleteDoc(doc(db, 'mapping_summary', t.id)); } catch (e) { /* best effort */ }
       }
     }
   }

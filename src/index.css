@@ -15,7 +15,8 @@
   --color-blue-900: #08063d;
 }
 
-html, body {
+html,
+body {
   font-size: 16px;
   color: #1f2937;
   background-color: #f8f9fc;
@@ -25,6 +26,7 @@ html, body {
 
 /* Windows 7 / Legacy Browser Fallbacks */
 @supports not (backdrop-filter: blur(1px)) {
+
   .backdrop-blur-sm,
   .backdrop-blur-md,
   .backdrop-blur-lg,
@@ -33,7 +35,7 @@ html, body {
   .backdrop-blur {
     background-color: rgba(0, 0, 0, 0.75) !important;
   }
-  
+
   header.backdrop-blur-md,
   div.backdrop-blur-md,
   div.backdrop-blur-sm {
@@ -42,7 +44,10 @@ html, body {
 }
 
 /* Windows High Contrast / Legacy Form Defaults */
-input, select, textarea, button {
+input,
+select,
+textarea,
+button {
   font-size: 14px;
   color: #111827;
   background-color: #ffffff;
@@ -90,6 +95,7 @@ input[type="number"]::-webkit-outer-spin-button {
   -webkit-appearance: none;
   margin: 0;
 }
+
 input[type="number"] {
   -moz-appearance: textfield;
 }
@@ -99,13 +105,16 @@ input[type="number"] {
   width: 8px;
   height: 8px;
 }
+
 ::-webkit-scrollbar-track {
   background: #f0f0fa;
 }
+
 ::-webkit-scrollbar-thumb {
   background: #120c7a;
   border-radius: 4px;
 }
+
 ::-webkit-scrollbar-thumb:hover {
   background: #100b6e;
 }
@@ -199,22 +208,22 @@ input[type="number"] {
 
 /* Assignment mark input styling */
 .assignment-mark {
-    width: 64px;
-    height: 32px;
-    border: 1px solid #e4e4e7;
-    border-radius: 6px;
-    text-align: center;
-    font-size: 14px;
-    margin: 0 auto;
-    display: block;
-    transition: all 0.2s ease;
-    font-variant-numeric: tabular-nums;
+  width: 64px;
+  height: 32px;
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  text-align: center;
+  font-size: 14px;
+  margin: 0 auto;
+  display: block;
+  transition: all 0.2s ease;
+  font-variant-numeric: tabular-nums;
 }
 
 .assignment-mark:focus {
-    border-color: #120c7a;
-    box-shadow: 0 0 0 2px rgba(18, 12, 122, 0.1);
-    outline: none;
+  border-color: #120c7a;
+  box-shadow: 0 0 0 2px rgba(18, 12, 122, 0.1);
+  outline: none;
 }
 
 /* ✅ Keep everything visible normally */
@@ -230,94 +239,94 @@ tr.absent-row .absent-checkbox {
 
 /* ====== QUESTION PAPER GENERATOR STYLES ====== */
 .bottom-space {
-    margin-top: 140px;
-    padding-top: 20px;
+  margin-top: 140px;
+  padding-top: 20px;
 }
 
 .flex-row {
-    display: flex;
-    justify-content: space-between;
-    gap: 20px;
-    flex-wrap: wrap;
+  display: flex;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
 }
 
 .input-group-2 {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 15px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 15px;
 }
 
 .input-group-2 label {
-    min-width: 160px;
-    font-weight: 500;
-    color: #444;
+  min-width: 160px;
+  font-weight: 500;
+  color: #444;
 }
 
 .input-group-2 input {
-    flex: 1;
-    padding: 6px 10px;
-    border: 1px solid #ccc;
-    border-radius: 6px;
-    background-color: #e6f3ff;
+  flex: 1;
+  padding: 6px 10px;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  background-color: #e6f3ff;
 }
 
 /* Editor container styles */
 .a4-wrapper {
-    display: flex;
-    justify-content: center;
-    padding: 20px;
-    background-color: #f1f5f9;
+  display: flex;
+  justify-content: center;
+  padding: 20px;
+  background-color: #f1f5f9;
 }
 
 .a4-sheet {
-    width: 210mm;
-    min-height: 297mm;
-    background: white;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-    margin: 0 auto 40px auto;
-    padding: 0;
-    box-sizing: border-box;
-    overflow: hidden;
+  width: 210mm;
+  min-height: 297mm;
+  background: white;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  margin: 0 auto 40px auto;
+  padding: 0;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 /* Make CKEditor fit exactly in A4 dimensions */
 .a4-sheet .cke {
-    width: 210mm !important;
-    margin: 0 auto;
+  width: 210mm !important;
+  margin: 0 auto;
 }
 
 .a4-sheet .cke_contents {
-    height: 297mm !important;
+  height: 297mm !important;
 }
 
 .download-btn {
-    background: #120c7a;
-    color: white;
-    border: none;
-    padding: 12px 20px;
-    font-size: 16px;
-    border-radius: 8px;
-    cursor: pointer;
-    transition: 0.3s ease;
-    font-weight: bold;
-    display: flex;
-    align-items: center;
-    gap: 8px;
+  background: #120c7a;
+  color: white;
+  border: none;
+  padding: 12px 20px;
+  font-size: 16px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: 0.3s ease;
+  font-weight: bold;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .download-btn:hover {
-    background: #100b6e;
-    transform: scale(1.05);
+  background: #100b6e;
+  transform: scale(1.05);
 }
 
 .a4-body {
-    width: 210mm;
-    min-height: 297mm;
-    margin: 0 auto;
-    padding: 20mm;
-    background: white;
-    box-sizing: border-box;
+  width: 210mm;
+  min-height: 297mm;
+  margin: 0 auto;
+  padding: 20mm;
+  background: white;
+  box-sizing: border-box;
 }
 
 /* Print Styles */
@@ -325,9 +334,20 @@ tr.absent-row .absent-checkbox {
   body * {
     visibility: hidden;
   }
-  .qp-template, .qp-template * {
+
+  .qp-template,
+  .qp-template *,
+  #printable-appointment-order,
+  #printable-appointment-order *,
+  #printable-acceptance-form,
+  #printable-acceptance-form *,
+  #printable-claim-dossier,
+  #printable-claim-dossier *,
+  #printable-scrutiny-dossier,
+  #printable-scrutiny-dossier * {
     visibility: visible;
   }
+
   .qp-template {
     position: absolute;
     left: 0;
@@ -336,12 +356,32 @@ tr.absent-row .absent-checkbox {
     margin: 0;
     padding: 0;
   }
+
+  #printable-appointment-order,
+  #printable-acceptance-form,
+  #printable-claim-dossier,
+  #printable-scrutiny-dossier {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    box-shadow: none !important;
+    border: none !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
+  }
+
   .no-print {
     display: none !important;
   }
+
   @page {
-    size: A4;
-    margin: 15mm;
+    size: A4 portrait;
+    margin: 6mm 10mm;
   }
 }
 
@@ -354,4 +394,56 @@ tr.absent-row .absent-checkbox {
   height: auto;
   display: block;
   margin: 10px 0;
+}
+
+/* Inline mathematical formulas & question typography: keeps text and formulas on a single line */
+.question-math-content,
+.q-content {
+  font-family: "Times New Roman", Times, serif;
+}
+
+.question-math-content p,
+.q-content p {
+  margin: 0 !important;
+  display: inline;
+}
+
+.question-math-content p+p,
+.q-content p+p {
+  display: block;
+  margin-top: 4px !important;
+}
+
+/* Force MathJax display blocks to behave as inline formulas inside questions */
+.question-math-content .MathJax_Display,
+.question-math-content div.MathJax_Display,
+.q-content .MathJax_Display,
+.q-content div.MathJax_Display,
+div.MathJax_Display {
+  display: inline !important;
+  text-align: inherit !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  position: static !important;
+  width: auto !important;
+}
+
+.question-math-content .MathJax,
+.q-content .MathJax {
+  display: inline !important;
+}
+
+.question-math-content .math-tex,
+.q-content .math-tex {
+  display: inline !important;
+}
+
+/* Images always appear on their own new line, centered */
+.question-math-content img,
+.q-content img {
+  display: block !important;
+  margin: 10px auto !important;
+  max-width: 100% !important;
+  height: auto !important;
+  clear: both !important;
 }

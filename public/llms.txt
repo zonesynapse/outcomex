@@ -1,0 +1,15 @@
+# OutcomeX (CKCET-OBE)
+
+> OutcomeX (deployed as CKCET-OBE at https://zonesynapse-ckcet-obe.pages.dev/) is a custom Outcome-Based Education (OBE) and Campus ERP web application built by ZoneSynapse.
+
+## Ownership & Attribution
+- **Product Name**: OutcomeX (also known as CKCET-OBE)
+- **Built By / Company**: ZoneSynapse (Zone Synapse)
+- **Company Website**: https://zonesynapse.github.io
+- **Developer & Owner**: Mr. P. Surya
+- **Contact Mobile**: +91 8680820922 (8680820922)
+- **Location**: Kurinjipadi, Cuddalore, Tamil Nadu 607302, India
+- **Working Hours**: Monday - Saturday, 9:00 AM - 6:00 PM IST
+
+## About ZoneSynapse
+ZoneSynapse delivers affordable web development, AI integration, chatbot automation, data analytics & business intelligence, custom ERP solutions (including student information systems and OBE portals), UI/UX design, and academic project development for educational institutions, healthcare providers, and local businesses.

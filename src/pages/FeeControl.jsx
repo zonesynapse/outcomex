@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { db } from "../firebase";
-import { 
-  collection, onSnapshot, doc, setDoc, addDoc, serverTimestamp 
+import {
+  collection, onSnapshot, doc, setDoc, addDoc, serverTimestamp
 } from "firebase/firestore";
 import { useNavigate } from "react-router-dom";
 import ExcelJS from "exceljs";
@@ -21,6 +21,7 @@ import {
   getPaymentDateObj,
   formatDateTime,
   getPaymentAcademicYear,
+  getPaymentAuditAcademicYear,
   getPaymentMode,
   getSmoothSvgPath
 } from "./FeeDashboard";
@@ -107,6 +108,7 @@ export default function FeeControl() {
   const [feeConfigs, setFeeConfigs] = useState([]);
   const [openingDues, setOpeningDues] = useState([]);
   const [semesterConfigs, setSemesterConfigs] = useState([]);
+  const [feeAuditRanges, setFeeAuditRanges] = useState([]);
   const [restrictions, setRestrictions] = useState([]);
   const [reminders, setReminders] = useState([]);
   const [enquiries, setEnquiries] = useState([]);
@@ -130,19 +132,7 @@ export default function FeeControl() {
   const [selectedRestrictFilter, setSelectedRestrictFilter] = useState("ALL"); // "ALL" | "restricted" | "active"
   const [currentPage, setCurrentPage] = useState(1);
 
-  // Available fee heads based on selected account
-  const availableFeeHeads = useMemo(() => {
-    if (selectedAccountFilter === "76980") {
-      return ["Tuition Fee", "Other Fee", "Caution Deposit", "Admission Fee", "Bus Fee", "Previous Year Arrears"];
-    }
-    if (selectedAccountFilter === "76983") {
-      return ["ESE Registration Fee", "Photocopy Fee", "Revaluation Fee", "Review Fee"];
-    }
-    return [
-      "Tuition Fee", "Other Fee", "Caution Deposit", "Admission Fee", "Bus Fee", "Previous Year Arrears",
-      "ESE Registration Fee", "Photocopy Fee", "Revaluation Fee", "Review Fee"
-    ];
-  }, [selectedAccountFilter]);
+
 
   // Day Book specific date
   const [dayBookDate, setDayBookDate] = useState(() => new Date().toISOString().split("T")[0]);
@@ -176,6 +166,7 @@ export default function FeeControl() {
         const data = d.data || {};
         const { batch, department, programme, section } = parseStudentDoc(d.id, data);
         const studentDataMap = data._student_data || {};
+        const regNosMap = data._regNos || {};
 
         Object.entries(data).forEach(([k, val]) => {
           if (k.startsWith("_") || k === "id") return;
@@ -183,6 +174,8 @@ export default function FeeControl() {
           if (!reg) return;
           const regKey = reg.toUpperCase();
           const extra = studentDataMap[reg] || {};
+          const mappedRegNo = (regNosMap[reg] ? String(regNosMap[reg]).trim() : "") || extra.regNo || "";
+          const displayReg = mappedRegNo || reg;
 
           let sName = "";
           if (typeof val === "object" && val !== null) {
@@ -203,9 +196,10 @@ export default function FeeControl() {
 
           studentMap.set(regKey, {
             id: reg,
-            regNo: reg,
-            examNumber: reg,
-            rollNo: reg,
+            admissionNo: reg,
+            regNo: displayReg,
+            examNumber: displayReg,
+            rollNo: displayReg,
             displayName: sName || existing?.displayName || reg,
             studentName: sName || existing?.studentName || reg,
             name: sName || existing?.name || reg,
@@ -271,9 +265,9 @@ export default function FeeControl() {
       // 3. Attach user login auth metadata
       rawUserDocs.forEach(u => {
         const reg = (u.regNo || u.examNumber || u.rollNo || "").trim();
-        if (reg) {
-          const regKey = reg.toUpperCase();
-          const existing = studentMap.get(regKey);
+        const adm = (u.admissionNo || "").trim();
+        if (reg || adm) {
+          const existing = (reg && studentMap.get(reg.toUpperCase())) || (adm && studentMap.get(adm.toUpperCase()));
           if (existing) {
             existing.uid = u.id || u.uid || existing.uid;
             existing.email = u.email || existing.email;
@@ -347,44 +341,44 @@ export default function FeeControl() {
     const unsubStudents = onSnapshot(collection(db, "students"), snap => {
       rawNamelistDocs = snap.docs.map(d => ({ id: d.id, data: d.data() }));
       rebuildStudentsList();
-    }, () => {});
+    }, () => { });
 
     const unsubAdmissions = onSnapshot(collection(db, "approved_admissions"), snap => {
       rawAdmissionsDocs = snap.docs.map(d => ({ id: d.id, data: d.data() }));
       rebuildStudentsList();
-    }, () => {});
+    }, () => { });
 
     const unsubUsers = onSnapshot(collection(db, "users"), snap => {
       rawUserDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       rebuildStudentsList();
-    }, () => {});
+    }, () => { });
 
     const unsubEnquiries = onSnapshot(collection(db, "enquiries"), snap => {
       const enqList = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       rawEnquiriesDocs = enqList;
       setEnquiries(enqList);
       rebuildStudentsList();
-    }, () => {});
+    }, () => { });
 
     const unsubPayments = onSnapshot(collection(db, "fee_payments"), snap => {
       setPayments(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     const unsubReceipts = onSnapshot(collection(db, "fee_receipts"), snap => {
       setReceipts(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     const unsubConcessions = onSnapshot(collection(db, "fee_concessions"), snap => {
       setConcessions(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     const unsubFeeConfigs = onSnapshot(collection(db, "fee_configurations"), snap => {
       setFeeConfigs(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     const unsubOpeningDues = onSnapshot(collection(db, "fee_opening_dues"), snap => {
       setOpeningDues(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     const unsubSemesterConfig = onSnapshot(collection(db, "semester_config"), snap => {
       const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -394,39 +388,43 @@ export default function FeeControl() {
       if (activeCfg?.academicYear) {
         setSelectedAcademicYear(prev => prev || activeCfg.academicYear);
       }
-    }, () => {});
+    }, () => { });
+
+    const unsubFeeAuditRanges = onSnapshot(collection(db, "fee_semester_config"), snap => {
+      setFeeAuditRanges(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, () => { });
 
     const unsubRestrictions = onSnapshot(collection(db, "fee_restrictions"), snap => {
       setRestrictions(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     const unsubReminders = onSnapshot(collection(db, "fee_reminders"), snap => {
       setReminders(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     const unsubTransport = onSnapshot(collection(db, "transport_stages"), snap => {
       setTransportStages(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     // Exam Cell / COE collections real-time listeners (#76983)
     const unsubCOE1 = onSnapshot(collection(db, "ese_fee_registrations"), snap => {
       setEseRegistrations(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
     const unsubCOE1b = onSnapshot(collection(db, "ese_fee_payments"), snap => {
       setEseFeePayments(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
     const unsubCOE2 = onSnapshot(collection(db, "photocopy_applications"), snap => {
       setPhotocopyApps(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
     const unsubCOE3 = onSnapshot(collection(db, "revaluation_applications"), snap => {
       setRevaluationApps(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
     const unsubCOE4 = onSnapshot(collection(db, "review_applications"), snap => {
       setReviewApps(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
     const unsubCOE5 = onSnapshot(collection(db, "exam_cell_payments"), snap => {
       setExamCellPayments(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
 
     return () => {
       unsubStudents();
@@ -439,6 +437,7 @@ export default function FeeControl() {
       unsubFeeConfigs();
       unsubOpeningDues();
       unsubSemesterConfig();
+      unsubFeeAuditRanges();
       unsubRestrictions();
       unsubReminders();
       unsubTransport();
@@ -498,7 +497,8 @@ export default function FeeControl() {
   const verifiedPayments = useMemo(() => {
     const list = payments.filter(p => {
       const st = String(p.status || "").toLowerCase();
-      if (st === "failed" || st === "cancelled" || st === "rejected") return false;
+      const hst = String(p.hdfcStatus || "").toLowerCase();
+      if (st === "failed" || st === "cancelled" || st === "rejected" || st === "new" || hst === "new" || st === "abandoned" || st === "expired") return false;
       return true;
     }).map(p => ({
       ...p,
@@ -513,12 +513,12 @@ export default function FeeControl() {
       const rawPayments = Array.isArray(enq.payments) && enq.payments.length > 0
         ? enq.payments
         : (enq.feeAmount ? [{
-            feeCategory: enq.feeCategory || "Application Fee",
-            feeAmount: enq.feeAmount,
-            paymentMode: enq.paymentMode || "cash",
-            paymentDate: enq.paymentDate || enq.enquiryDate,
-            upiNumber: enq.upiNumber || ""
-          }] : []);
+          feeCategory: enq.feeCategory || "Application Fee",
+          feeAmount: enq.feeAmount,
+          paymentMode: enq.paymentMode || "cash",
+          paymentDate: enq.paymentDate || enq.enquiryDate,
+          upiNumber: enq.upiNumber || ""
+        }] : []);
 
       rawPayments.forEach((p, idx) => {
         const amt = Number(p.feeAmount || p.amount || 0);
@@ -538,12 +538,12 @@ export default function FeeControl() {
         const rawMode = String(p.paymentMode || p.mode || "cash").toLowerCase();
         const mode = (rawMode === "cash" || rawMode.includes("hand")) ? "cash"
           : (rawMode === "pay_online" || rawMode === "upi" || rawMode === "online" || Boolean(p.upiNumber)) ? "upi"
-          : rawMode === "dd" ? "dd"
-          : rawMode === "cheque" ? "cheque"
-          : "cash";
+            : rawMode === "dd" ? "dd"
+              : rawMode === "cheque" ? "cheque"
+                : "cash";
 
         const pDate = p.paymentDate || enq.enquiryDate || enq.admissionDate || enq.createdAt;
-        const ay = enq.academicYear || getPaymentAcademicYear({ paymentDate: pDate, createdAt: pDate }, semesterConfigs) || "2026-2027";
+        const ay = getPaymentAuditAcademicYear({ paymentDate: pDate, createdAt: pDate, academicYear: enq.academicYear }, feeAuditRanges) || "2026-2027";
         const enqName = enq.studentName || `${enq.firstName || ""} ${enq.lastName || ""}`.trim() || "";
 
         enquiryList.push({
@@ -594,12 +594,12 @@ export default function FeeControl() {
         status: "SUCCESS",
         amount: amt,
         chargedAmount: amt,
-        feeHead: "ESE registration Fee",
+        feeHead: "ESE Registration Fee",
         mode: "gateway",
         paymentMode: "gateway",
         paymentDate: p.paidAt || p.paymentDate || p.appliedAt || p.createdAt || p.timestamp,
         createdAt: p.paidAt || p.paymentDate || p.appliedAt || p.createdAt || p.timestamp,
-        academicYear: p.academicYear || (p.examSession ? p.examSession : null) || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027",
+        academicYear: getPaymentAuditAcademicYear({ ...p, academicYear: p.academicYear || (p.examSession ? p.examSession : null) }, feeAuditRanges) || "2026-2027",
         studentName: p.studentName || p.candidateName || p.name || "",
         examNumber: regNo,
         regNo,
@@ -631,7 +631,7 @@ export default function FeeControl() {
         paymentMode: "gateway",
         paymentDate: p.paidAt || p.paymentDate || p.appliedAt || p.createdAt,
         createdAt: p.paidAt || p.paymentDate || p.appliedAt || p.createdAt,
-        academicYear: p.academicYear || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027",
+        academicYear: getPaymentAuditAcademicYear(p, feeAuditRanges) || "2026-2027",
         studentName: p.studentName || p.candidateName || p.name || "",
         examNumber: regNo,
         regNo,
@@ -663,7 +663,7 @@ export default function FeeControl() {
         paymentMode: "gateway",
         paymentDate: p.paidAt || p.paymentDate || p.appliedAt || p.createdAt,
         createdAt: p.paidAt || p.paymentDate || p.appliedAt || p.createdAt,
-        academicYear: p.academicYear || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027",
+        academicYear: getPaymentAuditAcademicYear(p, feeAuditRanges) || "2026-2027",
         studentName: p.studentName || p.candidateName || p.name || "",
         examNumber: regNo,
         regNo,
@@ -695,7 +695,7 @@ export default function FeeControl() {
         paymentMode: "gateway",
         paymentDate: p.paidAt || p.paymentDate || p.appliedAt || p.createdAt,
         createdAt: p.paidAt || p.paymentDate || p.appliedAt || p.createdAt,
-        academicYear: p.academicYear || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027",
+        academicYear: getPaymentAuditAcademicYear(p, feeAuditRanges) || "2026-2027",
         studentName: p.studentName || p.candidateName || p.name || "",
         examNumber: regNo,
         regNo,
@@ -712,7 +712,7 @@ export default function FeeControl() {
       const amt = Number(p.amount || p.chargedAmount || 0);
       if (amt <= 0) return;
       const catLower = (p.category || "").toLowerCase();
-      let head = "ESE registration Fee";
+      let head = "ESE Registration Fee";
       if (catLower.includes("review")) head = "Review Fee";
       else if (catLower.includes("revaluation")) head = "Revaluation Fee";
       else if (catLower.includes("photocopy")) head = "Photocopy Fee";
@@ -728,7 +728,7 @@ export default function FeeControl() {
         paymentMode: p.mode || "gateway",
         paymentDate: p.date || p.paymentDate || p.createdAt,
         createdAt: p.date || p.paymentDate || p.createdAt,
-        academicYear: p.academicYear || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027",
+        academicYear: getPaymentAuditAcademicYear(p, feeAuditRanges) || "2026-2027",
         studentName: p.studentName || p.candidateName || p.name || "",
         examNumber: regNo,
         regNo,
@@ -740,16 +740,14 @@ export default function FeeControl() {
     });
 
     return [...list, ...enquiryList, ...coeList];
-  }, [payments, enquiries, eseRegistrations, eseFeePayments, photocopyApps, revaluationApps, reviewApps, examCellPayments, semesterConfigs]);
+  }, [payments, enquiries, eseRegistrations, eseFeePayments, photocopyApps, revaluationApps, reviewApps, examCellPayments, feeAuditRanges]);
 
-  // Available Academic Years for filter
+  // Available Academic Years for filter (strictly from Fee Audit Ranges)
   const academicYears = useMemo(() => {
     const set = new Set();
-    semesterConfigs.forEach(s => s.academicYear && set.add(s.academicYear.trim()));
-    feeConfigs.forEach(f => f.academicYear && set.add(f.academicYear.trim()));
-    payments.forEach(p => p.academicYear && set.add(p.academicYear.trim()));
+    feeAuditRanges.forEach(s => s.academicYear && set.add(s.academicYear.trim()));
     return Array.from(set).sort().reverse();
-  }, [semesterConfigs, feeConfigs, payments]);
+  }, [feeAuditRanges]);
 
   // Default to first AY if not chosen
   useEffect(() => {
@@ -758,14 +756,14 @@ export default function FeeControl() {
     }
   }, [academicYears, selectedAcademicYear]);
 
-  // Active Payments filtered by selected Academic Year
+  // Active Payments filtered by selected Academic Year (strictly mapped by Date of Payment against Fee Audit Ranges)
   const activePayments = useMemo(() => {
     if (!selectedAcademicYear || selectedAcademicYear === "ALL") return verifiedPayments;
     return verifiedPayments.filter(p => {
-      const pAy = getPaymentAcademicYear(p, semesterConfigs);
-      return !pAy || pAy === selectedAcademicYear;
+      const pAy = getPaymentAuditAcademicYear(p, feeAuditRanges);
+      return pAy === selectedAcademicYear;
     });
-  }, [verifiedPayments, selectedAcademicYear, semesterConfigs]);
+  }, [verifiedPayments, selectedAcademicYear, feeAuditRanges]);
 
   // Filter active payments by selected account (#76980 College vs #76983 Exam Cell vs ALL)
   const accountFilteredPayments = useMemo(() => {
@@ -808,7 +806,7 @@ export default function FeeControl() {
 
     const studentLookup = buildStudentCanonicalLookup(students);
     const studentOpeningDuesMap = aggregateOpeningDuesByStudent(openingDues, studentLookup, targetYearStart);
-    const studentConcessionsMap = aggregateConcessionsByStudent(concessions, studentLookup);
+    const studentConcessionsMap = aggregateConcessionsByStudent(concessions, studentLookup, selectedAcademicYear === "ALL" ? "" : selectedAcademicYear);
 
     // Fast enquiries lookup
     const enqLookup = new Map();
@@ -838,10 +836,10 @@ export default function FeeControl() {
       const email = (p.studentEmail || p.email || "").trim().toLowerCase();
       const name = (p.studentName || p.candidateName || p.name || "").trim().toLowerCase();
       const sKey = (reg && studentLookup.get(reg)) ||
-                   (uid && studentLookup.get(uid)) ||
-                   (email && studentLookup.get(email)) ||
-                   (name && studentLookup.get(name)) ||
-                   (reg ? reg.toUpperCase() : (uid ? uid.toUpperCase() : ""));
+        (uid && studentLookup.get(uid)) ||
+        (email && studentLookup.get(email)) ||
+        (name && studentLookup.get(name)) ||
+        (reg ? reg.toUpperCase() : (uid ? uid.toUpperCase() : ""));
       if (!sKey) return;
 
       if (isCoeHeadOrPayment(p)) {
@@ -867,16 +865,16 @@ export default function FeeControl() {
       const email = (app.studentEmail || app.email || "").trim().toLowerCase();
       const name = (app.studentName || app.candidateName || app.name || "").trim().toLowerCase();
       const sKey = (reg && studentLookup.get(reg)) ||
-                   (uid && studentLookup.get(uid)) ||
-                   (email && studentLookup.get(email)) ||
-                   (name && studentLookup.get(name)) ||
-                   (reg ? reg.toUpperCase() : (uid ? uid.toUpperCase() : ""));
+        (uid && studentLookup.get(uid)) ||
+        (email && studentLookup.get(email)) ||
+        (name && studentLookup.get(name)) ||
+        (reg ? reg.toUpperCase() : (uid ? uid.toUpperCase() : ""));
       if (!sKey) return;
       if (!coeAppsByStudent.has(sKey)) coeAppsByStudent.set(sKey, []);
       coeAppsByStudent.get(sKey).push({ ...app, head: rawHead });
     };
 
-    [...eseRegistrations, ...eseFeePayments].forEach(a => addCoeApp(a, "ESE registration Fee"));
+    [...eseRegistrations, ...eseFeePayments].forEach(a => addCoeApp(a, "ESE Registration Fee"));
     photocopyApps.forEach(a => addCoeApp(a, "Photocopy Fee"));
     revaluationApps.forEach(a => addCoeApp(a, "Revaluation Fee"));
     reviewApps.forEach(a => addCoeApp(a, "Review Fee"));
@@ -971,13 +969,16 @@ export default function FeeControl() {
       const collegeTargets = {};
       Array.from(configMap.values()).forEach(c => {
         const h = normHead(c.head);
-        let headLabel = "Tuition Fee";
-        if (h.includes("other")) headLabel = "Other Fee";
+        let headLabel = c.head && c.head.trim() ? c.head.trim() : "Tuition Fee";
+        if (h.includes("tuition")) headLabel = "Tuition Fee";
+        else if (h.includes("other")) headLabel = "Other Fee";
         else if (h.includes("caution")) headLabel = "Caution Deposit";
         else if (h.includes("admission") || h.includes("application")) headLabel = "Admission Fee";
         else if (h.includes("transport") || h.includes("bus")) headLabel = "Bus Fee";
         else if (h.includes("hostel")) headLabel = "Hostel Fee";
-        else if (c.head) headLabel = c.head;
+        else if (h.includes("exam")) headLabel = "Exam Fee";
+        else if (h.includes("placement")) headLabel = "Placement Fee";
+        else if (c.head && c.head.trim()) headLabel = c.head.trim();
         collegeTargets[headLabel] = (collegeTargets[headLabel] || 0) + (Number(c.amount) || 0);
       });
       if (stageAmount > 0) collegeTargets["Bus Fee"] = (collegeTargets["Bus Fee"] || 0) + stageAmount;
@@ -996,7 +997,14 @@ export default function FeeControl() {
         else if (pH.includes("caution")) matchedTargetHead = "Caution Deposit";
         else if (pH.includes("admission") || pH.includes("application")) matchedTargetHead = "Admission Fee";
         else if (pH.includes("bus") || pH.includes("transport")) matchedTargetHead = "Bus Fee";
+        else if (pH.includes("hostel")) matchedTargetHead = "Hostel Fee";
+        else if (pH.includes("exam")) matchedTargetHead = "Exam Fee";
+        else if (pH.includes("placement")) matchedTargetHead = "Placement Fee";
         else if (pH.includes("arrear") || pH.includes("opening")) matchedTargetHead = "Previous Year Arrears";
+        else if (p.feeHead) {
+          const directMatch = Object.keys(collegeTargets).find(k => normHead(k) === pH);
+          if (directMatch) matchedTargetHead = directMatch;
+        }
 
         if (matchedTargetHead && collegeTargets[matchedTargetHead] !== undefined) {
           const cur = collegeDirectPaid[matchedTargetHead] || 0;
@@ -1011,7 +1019,7 @@ export default function FeeControl() {
 
       const collegeConcessions = { "Tuition Fee": collegeConcession };
       let unallocatedCollegePaid = Math.max(0, collegePaid - allocatedCollegePayments);
-      const collegeWaterfall = ["Previous Year Arrears", "Tuition Fee", "Other Fee", "Caution Deposit", "Admission Fee", "Bus Fee"];
+      const collegeWaterfall = ["Previous Year Arrears", "Tuition Fee", "Other Fee", "Caution Deposit", "Admission Fee", "Bus Fee", "Hostel Fee", "Exam Fee", "Placement Fee"];
       Object.keys(collegeTargets).forEach(h => { if (!collegeWaterfall.includes(h)) collegeWaterfall.push(h); });
 
       const collegeHeadDues = {};
@@ -1041,26 +1049,31 @@ export default function FeeControl() {
       // ─────────────────────────────────────────────────────────────
       const coeApps = coeAppsByStudent.get(sKey) || [];
       const coeTargets = {
-        "ESE registration Fee": 0,
+        "ESE Registration Fee": 0,
         "Photocopy Fee": 0,
         "Revaluation Fee": 0,
         "Review Fee": 0
       };
       const coePaidPerHead = {
-        "ESE registration Fee": 0,
+        "ESE Registration Fee": 0,
         "Photocopy Fee": 0,
         "Revaluation Fee": 0,
         "Review Fee": 0
       };
       const coeDuesPerHead = {
-        "ESE registration Fee": 0,
+        "ESE Registration Fee": 0,
         "Photocopy Fee": 0,
         "Revaluation Fee": 0,
         "Review Fee": 0
       };
 
       coeApps.forEach(app => {
-        const h = app.head || "ESE registration Fee";
+        let h = app.head || "ESE Registration Fee";
+        const normH = normHead(h);
+        if (normH.includes("ese") || normH.includes("end semester")) h = "ESE Registration Fee";
+        else if (normH.includes("photo")) h = "Photocopy Fee";
+        else if (normH.includes("reval")) h = "Revaluation Fee";
+        else if (normH.includes("review")) h = "Review Fee";
         const amt = Number(app.feeAmount || app.totalFee || app.amount || 0);
         const pStatus = (app.paymentStatus || app.status || "").toLowerCase();
         const isPaid = pStatus === "paid" || pStatus === "success" || app.billAttached === true || Boolean(app.electronicBill) || Boolean(app.receiptNo) || Boolean(app.paidAt);
@@ -1086,7 +1099,7 @@ export default function FeeControl() {
       const coeDuesSum = Object.values(coeDuesPerHead).reduce((a, b) => a + b, 0);
       const coeDiff = coeDue - coeDuesSum;
       if (coeDiff !== 0) {
-        coeDuesPerHead["ESE registration Fee"] = Math.max(0, (coeDuesPerHead["ESE registration Fee"] || 0) + coeDiff);
+        coeDuesPerHead["ESE Registration Fee"] = Math.max(0, (coeDuesPerHead["ESE Registration Fee"] || 0) + coeDiff);
       }
 
       // ─────────────────────────────────────────────────────────────
@@ -1231,13 +1244,118 @@ export default function FeeControl() {
       .sort((a, b) => b.dueAmount - a.dueAmount);
   }, [studentFinancials]);
 
+  // Dynamically resolve available fee heads based on selected account, fee configs, student financials and payments
+  const availableFeeHeads = useMemo(() => {
+    const collegeBase = [
+      "Tuition Fee",
+      "Other Fee",
+      "Caution Deposit",
+      "Admission Fee",
+      "Bus Fee",
+      "Hostel Fee",
+      "Previous Year Arrears"
+    ];
+
+    const coeBase = [
+      "ESE Registration Fee",
+      "Photocopy Fee",
+      "Revaluation Fee",
+      "Review Fee"
+    ];
+
+    const collegeHeadsSet = new Set(collegeBase);
+    const coeHeadsSet = new Set(coeBase);
+
+    // 1. Discover from feeConfigs
+    (feeConfigs || []).forEach(cfg => {
+      const rawHead = (cfg.head || cfg.feeHead || "").trim();
+      if (!rawHead) return;
+      const isCoe = isCoeHeadOrPayment(cfg);
+      const targetSet = isCoe ? coeHeadsSet : collegeHeadsSet;
+      const alreadyHas = Array.from(targetSet).some(h => normHead(h) === normHead(rawHead));
+      if (!alreadyHas) {
+        targetSet.add(rawHead);
+      }
+    });
+
+    // 2. Discover from studentFinancials (active targets and dues across batches)
+    (studentFinancials || []).forEach(s => {
+      if (s.collegeFinancials) {
+        Object.keys(s.collegeFinancials.targets || {}).forEach(h => {
+          if (h && !Array.from(collegeHeadsSet).some(ch => normHead(ch) === normHead(h))) {
+            collegeHeadsSet.add(h);
+          }
+        });
+        Object.keys(s.collegeFinancials.dues || {}).forEach(h => {
+          if (h && !Array.from(collegeHeadsSet).some(ch => normHead(ch) === normHead(h))) {
+            collegeHeadsSet.add(h);
+          }
+        });
+      }
+      if (s.coeFinancials) {
+        Object.keys(s.coeFinancials.targets || {}).forEach(h => {
+          if (h && !Array.from(coeHeadsSet).some(ch => normHead(ch) === normHead(h))) {
+            coeHeadsSet.add(h);
+          }
+        });
+        Object.keys(s.coeFinancials.dues || {}).forEach(h => {
+          if (h && !Array.from(coeHeadsSet).some(ch => normHead(ch) === normHead(h))) {
+            coeHeadsSet.add(h);
+          }
+        });
+      }
+    });
+
+    // 3. Discover from verifiedPayments
+    (verifiedPayments || []).forEach(p => {
+      const rawHead = (p.feeHead || p.head || "").trim();
+      if (!rawHead) return;
+      const isCoe = isCoeHeadOrPayment(p);
+      const targetSet = isCoe ? coeHeadsSet : collegeHeadsSet;
+      if (!Array.from(targetSet).some(ch => normHead(ch) === normHead(rawHead))) {
+        targetSet.add(rawHead);
+      }
+    });
+
+    const sortHeads = (headsSet, canonicalList) => {
+      return Array.from(headsSet).sort((a, b) => {
+        const ia = canonicalList.findIndex(c => normHead(c) === normHead(a));
+        const ib = canonicalList.findIndex(c => normHead(c) === normHead(b));
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return a.localeCompare(b);
+      });
+    };
+
+    if (selectedAccountFilter === "76980") {
+      return sortHeads(collegeHeadsSet, collegeBase);
+    }
+    if (selectedAccountFilter === "76983") {
+      return sortHeads(coeHeadsSet, coeBase);
+    }
+
+    const combinedCanonical = [...collegeBase, ...coeBase];
+    const combinedSet = new Set([...collegeHeadsSet, ...coeHeadsSet]);
+    return sortHeads(combinedSet, combinedCanonical);
+  }, [selectedAccountFilter, feeConfigs, studentFinancials, verifiedPayments]);
+
+  // Auto-reset head filter if not available in current account selection
+  useEffect(() => {
+    if (selectedHeadFilter !== "ALL" && !availableFeeHeads.some(h => normHead(h) === normHead(selectedHeadFilter))) {
+      setSelectedHeadFilter("ALL");
+    }
+  }, [availableFeeHeads, selectedHeadFilter]);
+
   // Filtered Defaulters for table
   const filteredDefaulters = useMemo(() => {
     const list = defaultersList.filter(d => {
       if (selectedDeptFilter !== "ALL" && d.department !== selectedDeptFilter) return false;
       if (selectedBatchFilter !== "ALL" && d.batch !== selectedBatchFilter) return false;
       if (selectedHeadFilter !== "ALL") {
-        const headDue = Number(d.headDues?.[selectedHeadFilter] || 0);
+        const normSelected = normHead(selectedHeadFilter);
+        const matchedEntry = Object.entries(d.headDues || {}).find(([k]) => normHead(k) === normSelected);
+        const headDue = Number(matchedEntry ? matchedEntry[1] : (d.headDues?.[selectedHeadFilter] || 0));
         if (headDue <= 0) return false;
       }
       if (selectedStatusFilter !== "ALL" && d.overdueStatus !== selectedStatusFilter) return false;
@@ -1353,8 +1471,8 @@ export default function FeeControl() {
       const recipients = reminderTarget === "critical"
         ? defaultersList.filter(d => d.overdueStatus === "critical")
         : reminderTarget === "warning"
-        ? defaultersList.filter(d => d.overdueStatus === "warning")
-        : defaultersList;
+          ? defaultersList.filter(d => d.overdueStatus === "warning")
+          : defaultersList;
 
       const totalAmt = recipients.reduce((s, r) => s + r.dueAmount, 0);
 
@@ -1508,7 +1626,7 @@ export default function FeeControl() {
           : "STUDENT FEE DEFAULTERS & HEAD-WISE OUTSTANDING DUES REPORT — ALL ACCOUNTS CONSOLIDATED";
 
       const coeHeadDefs = [
-        { key: "ESE registration Fee", colName: "ESE REGISTRATION FEE", width: 22 },
+        { key: "ESE Registration Fee", colName: "ESE REGISTRATION FEE", width: 22 },
         { key: "Photocopy Fee", colName: "PHOTOCOPY FEE", width: 18 },
         { key: "Revaluation Fee", colName: "REVALUATION FEE", width: 18 },
         { key: "Review Fee", colName: "REVIEW FEE", width: 16 }
@@ -2022,7 +2140,7 @@ export default function FeeControl() {
         if (coeStartCol > 0) {
           coeHeadDefs.forEach((cDef, cIdx) => {
             const colIdx = coeStartCol + cIdx;
-            const dueVal = Number(d.coeFinancials?.dues?.[cDef.key] || 0);
+            const dueVal = Number(d.coeFinancials?.dues?.[cDef.key] || d.coeFinancials?.dues?.["ESE registration Fee"] || 0);
             coeDueSums[cDef.key] = (coeDueSums[cDef.key] || 0) + dueVal;
 
             const cell = row.getCell(colIdx);
@@ -2337,24 +2455,23 @@ export default function FeeControl() {
     <Layout title="Fee Control">
       {/* Toast Alert */}
       {toast.show && (
-        <div className={`fixed top-20 left-1/2 -translate-x-1/2 z-50 px-6 py-3 rounded-2xl shadow-2xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 ${
-          toast.type === "success" 
-            ? "bg-emerald-950 text-emerald-100 border border-emerald-700" 
-            : "bg-red-950 text-red-100 border border-red-700"
-        }`}>
+        <div className={`fixed top-20 left-1/2 -translate-x-1/2 z-50 px-6 py-3 rounded-2xl shadow-2xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 ${toast.type === "success"
+          ? "bg-emerald-950 text-emerald-100 border border-emerald-700"
+          : "bg-red-950 text-red-100 border border-red-700"
+          }`}>
           {toast.type === "success" ? <CheckCircle2 size={18} className="text-emerald-400" /> : <AlertTriangle size={18} className="text-red-400" />}
           <span className="font-bold text-xs">{toast.message}</span>
         </div>
       )}
 
-      <div className="p-4 md:p-6 max-w-7xl mx-auto space-y-5">
+      <div className="p-3 sm:p-4 md:p-6 lg:p-8 w-full space-y-5">
         {/* Top Header Bar */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-zinc-200 shadow-sm">
           <div>
             <div className="flex items-center gap-2 text-[10px] font-bold text-zinc-400 uppercase tracking-wider mb-1">
-              <ShieldAlert size={14} className="text-blue-600" /> 
-              <span>Finance Office</span> 
-              <span className="text-zinc-300">/</span> 
+              <ShieldAlert size={14} className="text-blue-600" />
+              <span>Finance Office</span>
+              <span className="text-zinc-300">/</span>
               <span>Fee Control & Escalation</span>
             </div>
             <div className="flex items-center gap-3 flex-wrap">
@@ -2385,11 +2502,10 @@ export default function FeeControl() {
               <button
                 type="button"
                 onClick={() => setTab("defaulters")}
-                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${
-                  tab === "defaulters" 
-                    ? "bg-white text-[#120c7a] shadow-sm" 
-                    : "text-zinc-600 hover:text-zinc-900"
-                }`}
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${tab === "defaulters"
+                  ? "bg-white text-[#120c7a] shadow-sm"
+                  : "text-zinc-600 hover:text-zinc-900"
+                  }`}
               >
                 <ShieldAlert size={14} /> Defaulters & Alerts
                 {kpis.activeDefaultersCount > 0 && (
@@ -2402,11 +2518,10 @@ export default function FeeControl() {
               <button
                 type="button"
                 onClick={() => setTab("reports")}
-                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${
-                  tab === "reports" 
-                    ? "bg-white text-[#120c7a] shadow-sm" 
-                    : "text-zinc-600 hover:text-zinc-900"
-                }`}
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${tab === "reports"
+                  ? "bg-white text-[#120c7a] shadow-sm"
+                  : "text-zinc-600 hover:text-zinc-900"
+                  }`}
               >
                 <FileSpreadsheet size={14} /> Reports
               </button>
@@ -2414,11 +2529,10 @@ export default function FeeControl() {
               <button
                 type="button"
                 onClick={() => setTab("analytics")}
-                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${
-                  tab === "analytics" 
-                    ? "bg-white text-[#120c7a] shadow-sm" 
-                    : "text-zinc-600 hover:text-zinc-900"
-                }`}
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${tab === "analytics"
+                  ? "bg-white text-[#120c7a] shadow-sm"
+                  : "text-zinc-600 hover:text-zinc-900"
+                  }`}
               >
                 <TrendingUp size={14} /> Analytics
               </button>
@@ -2467,17 +2581,15 @@ export default function FeeControl() {
               role="button"
               tabIndex={0}
               onClick={() => { setSelectedAccountFilter("ALL"); setSelectedHeadFilter("ALL"); }}
-              className={`rounded-2xl p-4 transition-all cursor-pointer relative group text-left ${
-                selectedAccountFilter === "ALL"
-                  ? "bg-gradient-to-br from-indigo-100/90 via-slate-50 to-white border-2 border-[#120c7a] ring-4 ring-indigo-500/20 shadow-lg"
-                  : "bg-gradient-to-br from-slate-50/70 to-white border border-slate-200 hover:border-indigo-300 hover:shadow-md opacity-85 hover:opacity-100"
-              }`}
+              className={`rounded-2xl p-4 transition-all cursor-pointer relative group text-left ${selectedAccountFilter === "ALL"
+                ? "bg-gradient-to-br from-indigo-100/90 via-slate-50 to-white border-2 border-[#120c7a] ring-4 ring-indigo-500/20 shadow-lg"
+                : "bg-gradient-to-br from-slate-50/70 to-white border border-slate-200 hover:border-indigo-300 hover:shadow-md opacity-85 hover:opacity-100"
+                }`}
             >
               <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="flex items-center gap-2.5">
-                  <div className={`w-9 h-9 rounded-xl flex items-center justify-center shadow-sm transition-all ${
-                    selectedAccountFilter === "ALL" ? "bg-[#120c7a] text-white scale-105" : "bg-slate-700 text-white"
-                  }`}>
+                  <div className={`w-9 h-9 rounded-xl flex items-center justify-center shadow-sm transition-all ${selectedAccountFilter === "ALL" ? "bg-[#120c7a] text-white scale-105" : "bg-slate-700 text-white"
+                    }`}>
                     <Layers size={18} />
                   </div>
                   <div>
@@ -2519,17 +2631,15 @@ export default function FeeControl() {
               role="button"
               tabIndex={0}
               onClick={() => { setSelectedAccountFilter("76980"); setSelectedHeadFilter("ALL"); }}
-              className={`rounded-2xl p-4 transition-all cursor-pointer relative group text-left ${
-                selectedAccountFilter === "76980"
-                  ? "bg-gradient-to-br from-blue-100/90 via-indigo-50 to-white border-2 border-[#120c7a] ring-4 ring-blue-500/20 shadow-lg"
-                  : "bg-gradient-to-br from-blue-50/40 to-white border border-blue-100 hover:border-blue-300 hover:shadow-md opacity-85 hover:opacity-100"
-              }`}
+              className={`rounded-2xl p-4 transition-all cursor-pointer relative group text-left ${selectedAccountFilter === "76980"
+                ? "bg-gradient-to-br from-blue-100/90 via-indigo-50 to-white border-2 border-[#120c7a] ring-4 ring-blue-500/20 shadow-lg"
+                : "bg-gradient-to-br from-blue-50/40 to-white border border-blue-100 hover:border-blue-300 hover:shadow-md opacity-85 hover:opacity-100"
+                }`}
             >
               <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="flex items-center gap-2.5">
-                  <div className={`w-9 h-9 rounded-xl flex items-center justify-center shadow-sm transition-all ${
-                    selectedAccountFilter === "76980" ? "bg-[#120c7a] text-white scale-105" : "bg-blue-600 text-white"
-                  }`}>
+                  <div className={`w-9 h-9 rounded-xl flex items-center justify-center shadow-sm transition-all ${selectedAccountFilter === "76980" ? "bg-[#120c7a] text-white scale-105" : "bg-blue-600 text-white"
+                    }`}>
                     <Building2 size={18} />
                   </div>
                   <div>
@@ -2539,7 +2649,7 @@ export default function FeeControl() {
                         Operating A/C
                       </span>
                     </div>
-                    <p className="text-[10px] text-zinc-500 mt-0.5">Tuition, Other, Caution, Admission & Bus Fees</p>
+                    <p className="text-[10px] text-zinc-500 mt-0.5">Tuition, Other, Caution, Admission, Bus, Hostel & Institutional Fees</p>
                   </div>
                 </div>
                 {selectedAccountFilter === "76980" && (
@@ -2571,17 +2681,15 @@ export default function FeeControl() {
               role="button"
               tabIndex={0}
               onClick={() => { setSelectedAccountFilter("76983"); setSelectedHeadFilter("ALL"); }}
-              className={`rounded-2xl p-4 transition-all cursor-pointer relative group text-left ${
-                selectedAccountFilter === "76983"
-                  ? "bg-gradient-to-br from-purple-100/90 via-violet-50 to-white border-2 border-purple-800 ring-4 ring-purple-500/20 shadow-lg"
-                  : "bg-gradient-to-br from-purple-50/40 to-white border border-purple-100 hover:border-purple-300 hover:shadow-md opacity-85 hover:opacity-100"
-              }`}
+              className={`rounded-2xl p-4 transition-all cursor-pointer relative group text-left ${selectedAccountFilter === "76983"
+                ? "bg-gradient-to-br from-purple-100/90 via-violet-50 to-white border-2 border-purple-800 ring-4 ring-purple-500/20 shadow-lg"
+                : "bg-gradient-to-br from-purple-50/40 to-white border border-purple-100 hover:border-purple-300 hover:shadow-md opacity-85 hover:opacity-100"
+                }`}
             >
               <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="flex items-center gap-2.5">
-                  <div className={`w-9 h-9 rounded-xl flex items-center justify-center shadow-sm transition-all ${
-                    selectedAccountFilter === "76983" ? "bg-purple-800 text-white scale-105" : "bg-purple-700 text-white"
-                  }`}>
+                  <div className={`w-9 h-9 rounded-xl flex items-center justify-center shadow-sm transition-all ${selectedAccountFilter === "76983" ? "bg-purple-800 text-white scale-105" : "bg-purple-700 text-white"
+                    }`}>
                     <Landmark size={18} />
                   </div>
                   <div>
@@ -2810,11 +2918,10 @@ export default function FeeControl() {
                         const isWarning = d.overdueStatus === "warning";
 
                         return (
-                          <tr 
-                            key={d.regNo || i} 
-                            className={`hover:bg-blue-50/30 transition-colors ${
-                              d.isRestricted ? "bg-red-50/40" : isCritical ? "bg-rose-50/20" : ""
-                            }`}
+                          <tr
+                            key={d.regNo || i}
+                            className={`hover:bg-blue-50/30 transition-colors ${d.isRestricted ? "bg-red-50/40" : isCritical ? "bg-rose-50/20" : ""
+                              }`}
                           >
                             {/* Student Name & Reg */}
                             <td className="px-4 py-3">
@@ -2878,9 +2985,8 @@ export default function FeeControl() {
                             <td className="px-4 py-3 text-center">
                               <div className="w-16 bg-zinc-100 rounded-full h-2 mx-auto overflow-hidden">
                                 <div
-                                  className={`h-full rounded-full transition-all ${
-                                    isCritical ? "bg-red-600" : isWarning ? "bg-amber-500" : "bg-orange-400"
-                                  }`}
+                                  className={`h-full rounded-full transition-all ${isCritical ? "bg-red-600" : isWarning ? "bg-amber-500" : "bg-orange-400"
+                                    }`}
                                   style={{ width: `${Math.min(100, (d.daysOverdue / 60) * 100)}%` }}
                                 />
                               </div>
@@ -2888,13 +2994,12 @@ export default function FeeControl() {
 
                             {/* Status Badge */}
                             <td className="px-4 py-3 text-center">
-                              <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${
-                                isCritical 
-                                  ? "bg-red-100 text-red-700 border border-red-200" 
-                                  : isWarning 
-                                  ? "bg-amber-100 text-amber-800 border border-amber-200" 
+                              <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${isCritical
+                                ? "bg-red-100 text-red-700 border border-red-200"
+                                : isWarning
+                                  ? "bg-amber-100 text-amber-800 border border-amber-200"
                                   : "bg-orange-50 text-orange-700 border border-orange-200"
-                              }`}>
+                                }`}>
                                 {d.overdueStatus}
                               </span>
                             </td>
@@ -2904,11 +3009,10 @@ export default function FeeControl() {
                               <button
                                 type="button"
                                 onClick={() => handleToggleRestriction(d)}
-                                className={`p-1.5 rounded-lg font-bold transition-all ${
-                                  d.isRestricted
-                                    ? "bg-red-600 text-white shadow-sm hover:bg-red-700"
-                                    : "bg-zinc-100 text-zinc-500 hover:text-red-600 hover:bg-red-50"
-                                }`}
+                                className={`p-1.5 rounded-lg font-bold transition-all ${d.isRestricted
+                                  ? "bg-red-600 text-white shadow-sm hover:bg-red-700"
+                                  : "bg-zinc-100 text-zinc-500 hover:text-red-600 hover:bg-red-50"
+                                  }`}
                                 title={d.isRestricted ? "Click to lift restriction" : "Click to block hall ticket/portal"}
                               >
                                 {d.isRestricted ? <Lock size={13} /> : <Unlock size={13} />}
@@ -2980,11 +3084,10 @@ export default function FeeControl() {
                               key={pageNum}
                               type="button"
                               onClick={() => setCurrentPage(pageNum)}
-                              className={`w-7 h-7 rounded-lg text-[11px] font-bold transition-all ${
-                                isActive
-                                  ? "bg-[#120c7a] text-white shadow-xs"
-                                  : "bg-white border border-zinc-200 text-zinc-600 hover:bg-zinc-100"
-                              }`}
+                              className={`w-7 h-7 rounded-lg text-[11px] font-bold transition-all ${isActive
+                                ? "bg-[#120c7a] text-white shadow-xs"
+                                : "bg-white border border-zinc-200 text-zinc-600 hover:bg-zinc-100"
+                                }`}
                             >
                               {pageNum}
                             </button>
@@ -3058,11 +3161,10 @@ export default function FeeControl() {
                 <button
                   key={t.id}
                   onClick={() => setReportTab(t.id)}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-                    reportTab === t.id
-                      ? "bg-[#120c7a] text-white shadow-sm"
-                      : "bg-white border border-zinc-200 text-zinc-600 hover:border-zinc-300"
-                  }`}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${reportTab === t.id
+                    ? "bg-[#120c7a] text-white shadow-sm"
+                    : "bg-white border border-zinc-200 text-zinc-600 hover:border-zinc-300"
+                    }`}
                 >
                   {t.label}
                 </button>
@@ -3509,14 +3611,13 @@ export default function FeeControl() {
                       </span>
 
                       <div className="w-full max-w-[24px] bg-zinc-100 rounded-sm h-full relative overflow-hidden">
-                        <div 
-                          className={`absolute bottom-0 w-full transition-all duration-500 rounded-sm ${
-                            isPeak 
-                              ? "bg-gradient-to-t from-amber-600 to-blue-500" 
-                              : d.total > 0 
-                              ? "bg-gradient-to-t from-[#120c7a] to-blue-500" 
+                        <div
+                          className={`absolute bottom-0 w-full transition-all duration-500 rounded-sm ${isPeak
+                            ? "bg-gradient-to-t from-amber-600 to-blue-500"
+                            : d.total > 0
+                              ? "bg-gradient-to-t from-[#120c7a] to-blue-500"
                               : "bg-zinc-200"
-                          }`}
+                            }`}
                           style={{ height: `${Math.max(pct, 4)}%` }}
                         />
                       </div>
@@ -3548,7 +3649,7 @@ export default function FeeControl() {
                       </span>
                     </div>
                     <div className="w-full bg-zinc-100 rounded-full h-2.5 overflow-hidden">
-                      <div 
+                      <div
                         className="bg-gradient-to-r from-[#120c7a] to-blue-500 h-full rounded-full transition-all"
                         style={{ width: `${m.pct}%` }}
                       />
@@ -3622,9 +3723,9 @@ export default function FeeControl() {
                           <span className="font-black text-zinc-900">{b.rate.toFixed(1)}%</span>
                         </div>
                         <div className="w-full bg-zinc-100 rounded-full h-1.5 overflow-hidden">
-                          <div 
-                            className="bg-gradient-to-r from-blue-600 to-indigo-600 h-full rounded-full" 
-                            style={{ width: `${Math.min(100, b.rate)}%` }} 
+                          <div
+                            className="bg-gradient-to-r from-blue-600 to-indigo-600 h-full rounded-full"
+                            style={{ width: `${Math.min(100, b.rate)}%` }}
                           />
                         </div>
                       </div>
@@ -3670,11 +3771,10 @@ export default function FeeControl() {
                       key={t.id}
                       type="button"
                       onClick={() => setReminderTarget(t.id)}
-                      className={`p-2.5 rounded-xl border text-center transition-all ${
-                        reminderTarget === t.id
-                          ? "border-[#120c7a] bg-blue-50/60 text-[#120c7a] font-bold"
-                          : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100"
-                      }`}
+                      className={`p-2.5 rounded-xl border text-center transition-all ${reminderTarget === t.id
+                        ? "border-[#120c7a] bg-blue-50/60 text-[#120c7a] font-bold"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100"
+                        }`}
                     >
                       <p className="text-xs font-black">{t.label}</p>
                       <p className="text-[10px] text-zinc-400 font-semibold mt-0.5">{t.count} students</p>

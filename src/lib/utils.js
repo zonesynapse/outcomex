@@ -1,6 +1,7 @@
 import { clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
-import { deleteField } from "firebase/firestore";
+import { deleteField, doc, getDoc, collection, getDocs, query, where } from "firebase/firestore";
+import { isDeptMatch } from "./departmentRegistry";
 
 /**
  * Utility for merging tailwind classes
@@ -16,42 +17,48 @@ export function sanitizeKey(key) {
 
 export function formatProgrammeKey(p) {
   if (!p) return "";
-  if (p === 'B.E.') return 'B_E';
-  if (p === 'B.Tech.') return 'B_Tech';
-  if (p === 'M.E.') return 'M_E';
-  if (p === 'M.Tech.') return 'M_Tech';
-  return String(p).replace(/[.#$[\]/ ]/g, '_');
+  const trimmed = String(p).trim();
+  // Strip trailing dot on abbreviated degrees (e.g. "B.E." -> "B_E", "B.Sc." -> "B_Sc") so keys stay canonical
+  const withoutTrailingDot = /^([A-Za-z]{1,4}\.)+$/.test(trimmed) || /\.[A-Za-z]{1,5}\.$/.test(trimmed)
+    ? trimmed.replace(/\.+$/, '')
+    : trimmed;
+  return withoutTrailingDot.replace(/[.#$[\]/ ]/g, '_');
 }
 
 export function formatProgDisplay(prog) {
-  if (prog === 'B_E') return 'B.E.';
-  if (prog === 'B_Tech') return 'B.Tech.';
-  if (prog === 'M_E') return 'M.E.';
-  if (prog === 'M_Tech') return 'M.Tech.';
-  return prog;
+  if (!prog) return "";
+  const str = String(prog).trim();
+  if (!str.includes('_')) return str;
+  const parts = str.split('_').filter(Boolean);
+  // Abbreviated degree tokens like B_E, B_Tech, M_E, M_Tech, B_Sc, M_Sc, Ph_D, B_C_A -> B.E., B.Tech., B.Sc., Ph.D.
+  if (parts.length >= 2 && parts.every(seg => /^[A-Za-z]{1,4}$/.test(seg))) {
+    return parts.join('.') + '.';
+  }
+  return parts.join(' ');
 }
 
 export function formatDepartmentDisplay(dept, prog) {
   if (!dept) return prog ? formatProgDisplay(prog) : "";
-  let str = String(dept).trim();
+  let str = String(dept).trim().replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
 
-  if (str.startsWith("B_E_")) {
-    str = "B.E. " + str.slice(4);
-  } else if (str.startsWith("B_Tech_")) {
-    str = "B.Tech. " + str.slice(7);
-  } else if (str.startsWith("M_E_")) {
-    str = "M.E. " + str.slice(4);
-  } else if (str.startsWith("M_Tech_")) {
-    str = "M.Tech. " + str.slice(7);
+  // Normalize leading sanitized degree tokens (e.g. "B E EEE" -> "B.E. EEE", "B Tech AI" -> "B.Tech. AI", "B Sc CS" -> "B.Sc. CS")
+  const leadDegreeMatch = str.match(/^([A-Za-z]{1,4})\s+([A-Za-z]{1,4})\s+(.+)$/);
+  if (leadDegreeMatch) {
+    const [, p1, p2, rest] = leadDegreeMatch;
+    if (p1.length <= 2 || /^(tech|arch|sc|com|voc|des|pharm|ed)$/i.test(p2)) {
+      str = `${p1}.${p2}. ${rest}`;
+    }
   }
 
-  str = str.replace(/_/g, ' ');
-  str = str.replace(/\s+/g, ' ').trim();
-
-  if (prog && !str.toLowerCase().startsWith("b.e") && !str.toLowerCase().startsWith("b.tech") && !str.toLowerCase().startsWith("m.e") && !str.toLowerCase().startsWith("m.tech")) {
+  if (prog) {
     const formattedProg = formatProgDisplay(prog);
-    if (formattedProg && !str.startsWith(formattedProg)) {
-      str = `${formattedProg} ${str}`;
+    const normStart = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (formattedProg && !normStart(str).startsWith(normStart(formattedProg))) {
+      // Avoid prepending if str already starts with another degree token
+      const alreadyHasDegree = /^[A-Za-z]{1,4}\.[A-Za-z]{1,5}\.?\s+/i.test(str);
+      if (!alreadyHasDegree) {
+        str = `${formattedProg} ${str}`;
+      }
     }
   }
 
@@ -179,39 +186,38 @@ export function parseStudentDocId(id, availableProgrammes = []) {
   const parts = id.split('_');
   const batch = parts[0] || "";
 
-  // Let's strip the batch part
   const remainingParts = parts.slice(1);
   if (remainingParts.length === 0) {
     return { batch, programme: "", department: "", section: "" };
   }
 
-  // Check if last part is a section (starts with "Sec")
   let section = "";
   if (remainingParts.length > 1 && remainingParts[remainingParts.length - 1].toLowerCase().startsWith("sec")) {
     section = remainingParts.pop();
   }
 
-  const commonProgKeys = ["B_Tech", "B_E", "M_Tech", "M_E", "B_Sc", "M_Sc", "B_C_A", "M_C_A", "B_B_A", "M_B_A", "B_Com", "M_Com", "B_A", "M_A"];
-  const allProgKeys = Array.from(new Set([...commonProgKeys, ...availableProgrammes]));
+  const normalizedCustomProgs = Array.isArray(availableProgrammes)
+    ? Array.from(new Set(availableProgrammes.flatMap(p => [p, formatProgrammeKey(p)]).filter(Boolean)))
+    : [];
 
   let matchedProgKey = "";
   for (let i = remainingParts.length - 1; i >= 1; i--) {
     const candidate = remainingParts.slice(0, i).join('_');
-    if (allProgKeys.includes(candidate)) {
+    if (normalizedCustomProgs.includes(candidate)) {
       matchedProgKey = candidate;
       remainingParts.splice(0, i);
       break;
     }
   }
 
-  if (!matchedProgKey) {
-    if (remainingParts.length >= 2) {
-      if (remainingParts[0] === "B" || remainingParts[0] === "M" || remainingParts[0] === "b" || remainingParts[0] === "m") {
-        matchedProgKey = `${remainingParts[0].toUpperCase()}_${remainingParts[1]}`;
-        remainingParts.splice(0, 2);
-      } else {
-        matchedProgKey = remainingParts.shift() || "";
-      }
+  // Dynamic degree-token fallback when availableProgrammes wasn't provided or doesn't list legacy keys
+  if (!matchedProgKey && remainingParts.length > 0) {
+    const joined = remainingParts.join('_');
+    const stripped = stripSanitizedDegreePrefix(joined, availableProgrammes);
+    if (stripped && stripped !== joined && joined.endsWith(`_${stripped}`)) {
+      matchedProgKey = joined.slice(0, joined.length - stripped.length - 1);
+      const restParts = stripped.split('_');
+      remainingParts.splice(0, remainingParts.length, ...restParts);
     } else {
       matchedProgKey = remainingParts.shift() || "";
     }
@@ -681,16 +687,17 @@ export function getAllCandidateAttendanceDocIds({ programme, department, batch, 
     ...(/^PG$/i.test(progKey) || /postgraduate/i.test(programme) ? ['M.E.', 'M.Tech.', 'MBA', 'MCA'] : [])
   ].filter(Boolean)));
 
+  const deptNoDegreeRaw = stripDegreePrefixDynamic(department, [programme]);
   const deptClean = cleanKey(department);
-  const deptNoDegree = cleanKey(department.replace(/^(B\.?Tech\.?|B\.?E\.?|M\.?E\.?|M\.?Tech\.?|MBA|MCA)\s+/i, ''));
+  const deptNoDegree = cleanKey(deptNoDegreeRaw);
   const deptUnderscore = sanitizeKey(department);
-  const deptNoDegreeUnderscore = sanitizeKey(department.replace(/^(B\.?Tech\.?|B\.?E\.?|M\.?E\.?|M\.?Tech\.?|MBA|MCA)\s+/i, ''));
+  const deptNoDegreeUnderscore = sanitizeKey(deptNoDegreeRaw);
   let deptAcronym = '';
   const matchAcronym = department.match(/\(([^)]+)\)/);
   if (matchAcronym) {
     deptAcronym = cleanKey(matchAcronym[1]);
   } else {
-    const words = department.replace(/^(B\.?Tech\.?|B\.?E\.?|M\.?E\.?|M\.?Tech\.?|MBA|MCA)\s+/i, '').split(/[\s&/_-]+/);
+    const words = deptNoDegreeRaw.split(/[\s&/_-]+/).filter(Boolean);
     if (words.length > 1) {
       deptAcronym = cleanKey(words.map(w => w[0]).join(''));
     }
@@ -762,10 +769,14 @@ export function getAllCandidateAttendanceDocIds({ programme, department, batch, 
     '' // allow empty semester for legacy doc IDs
   ]);
 
+  const noSpaceSub = cleanKey(subjectCode).replace(/\s+/g, '');
+  const spacedSubMatch = noSpaceSub.match(/^([A-Za-z]+)(\d+.*)$/);
+  const spacedSubVariants = spacedSubMatch ? [`${spacedSubMatch[1]} ${spacedSubMatch[2]}`, `${spacedSubMatch[1]}_${spacedSubMatch[2]}`] : [];
   const subCodes = Array.from(new Set([
     cleanKey(subjectCode),
-    cleanKey(subjectCode).replace(/\s+/g, ''),
+    noSpaceSub,
     cleanKey(subjectCode).replace(/\s+/g, '_'),
+    ...spacedSubVariants,
     ...legacyCodes.map(cleanKey),
     ...legacyCodes.map(c => cleanKey(c).replace(/\s+/g, ''))
   ].filter(Boolean)));
@@ -1364,6 +1375,415 @@ export function calculateStudentAttendanceOverview({
     overallPercentage
   };
 }
+
+/**
+ * Extracts Register Number and Admission Number aliases for a student entry inside a `students` document.
+ */
+export function resolveStudentIdsFromDocEntry(docData, key, val) {
+  const safeData = (docData && typeof docData === 'object') ? docData : {};
+  const regNosMap = safeData._regNos || {};
+  const studentDataMap = safeData._student_data || {};
+  const extra = (studentDataMap[key] && typeof studentDataMap[key] === 'object') ? studentDataMap[key] : {};
+  const rawObj = (val && typeof val === 'object') ? val : {};
+
+  const regNo = String(
+    regNosMap[key] ||
+    extra.regNo || extra.registerNo || extra.registerNumber || extra.reg_no || extra.universityRegNo ||
+    rawObj.regNo || rawObj.registerNo || rawObj.registerNumber || rawObj.reg_no || rawObj.universityRegNo ||
+    ''
+  ).trim();
+
+  const admissionNo = String(extra.admissionNo || rawObj.admissionNo || '').trim();
+  const rollNo = String(extra.rollNo || rawObj.rollNo || '').trim();
+  const admNo = String(admissionNo || extra.admNo || rawObj.admNo || rollNo || key || '').trim();
+  const uid = String(extra.uid || rawObj.uid || '').trim();
+
+  const bySem = {};
+  if (safeData._statusBySem && typeof safeData._statusBySem === 'object') {
+    Object.entries(safeData._statusBySem).forEach(([semKey, map]) => {
+      if (map && typeof map === 'object' && map[key] !== undefined) {
+        bySem[semKey] = map[key];
+      }
+    });
+  }
+  const byAY = {};
+  if (safeData._statusByAY && typeof safeData._statusByAY === 'object') {
+    Object.entries(safeData._statusByAY).forEach(([ayKey, map]) => {
+      if (map && typeof map === 'object' && map[key] !== undefined) {
+        byAY[ayKey] = map[key];
+      }
+    });
+  }
+  const statusMeta = {
+    globalStatus: safeData._status?.[key],
+    inactiveFromSem: safeData._inactiveFromSem?.[key],
+    bySem,
+    byAY
+  };
+
+  return { regNo, admNo, admissionNo, rollNo, uid, rawObj, statusMeta };
+}
+
+/**
+ * Checks whether a student is marked inactive for the given academic year and/or semester,
+ * matching the precedence used by Reports, MarkEntry, and Attendance.
+ */
+export function isStudentInactiveForPeriod(statusMeta, academicYear = '', semester = '') {
+  if (!statusMeta) return false;
+  const selSemNum = semester ? (parseInt(String(semester).replace(/\D/g, ''), 10) || null) : null;
+  const semKey = (academicYear && selSemNum != null) ? `${academicYear}_${selSemNum}` : null;
+
+  if (selSemNum != null && statusMeta.inactiveFromSem != null && Number(selSemNum) >= Number(statusMeta.inactiveFromSem)) {
+    return true;
+  }
+  if (semKey && statusMeta.bySem && statusMeta.bySem[semKey] !== undefined) {
+    return statusMeta.bySem[semKey] === 'inactive' || statusMeta.bySem[semKey] === false;
+  }
+  if (academicYear && statusMeta.byAY && statusMeta.byAY[academicYear] !== undefined) {
+    return statusMeta.byAY[academicYear] === 'inactive' || statusMeta.byAY[academicYear] === false;
+  }
+  if (statusMeta.globalStatus === 'inactive' || statusMeta.globalStatus === false) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Builds the IA Consolidation candidate student map and resolves each student's University Register Number
+ * across `students` metadata (`_regNos`, `_student_data`, raw fields), `student_section_index`,
+ * scoped `student_index`, and student `users` records while preserving `admNo` for marks lookup.
+ */
+export async function buildIaCandidateStudentsMap({
+  db,
+  sectionStudents = [],
+  reportBatch = '',
+  reportSection = '',
+  reportAcademicYear = '',
+  reportSemester = '',
+  department = '',
+  allStudentNames = {}
+}) {
+  const filtered = (sectionStudents || []).filter(st => {
+    if (!st || (!st.reg && !st.admNo)) return false;
+    if (reportBatch && st.batch !== reportBatch) return false;
+    if (reportSection) {
+      const stSec = st.docId?.split('_').find(p => p.startsWith('Sec-'));
+      if (stSec && stSec !== reportSection) return false;
+    }
+    if (isStudentInactiveForPeriod(st.statusMeta, reportAcademicYear, reportSemester)) return false;
+    return true;
+  });
+
+  const docIds = new Set();
+  const stripSecSuffix = (id) => String(id || '').replace(/_(Sec-[A-Za-z0-9]+|Section-[A-Za-z0-9]+)$/i, '');
+  filtered.forEach(st => {
+    if (st.docId) {
+      docIds.add(st.docId);
+      const baseId = stripSecSuffix(st.docId);
+      if (baseId && baseId !== st.docId) docIds.add(baseId);
+    }
+  });
+
+  const secIndexByDocId = {};
+  if (db && docIds.size > 0) {
+    try {
+      const idList = Array.from(docIds);
+      const snaps = await Promise.allSettled(idList.map(id => getDoc(doc(db, 'student_section_index', id))));
+      snaps.forEach((res, i) => {
+        if (res.status === 'fulfilled' && res.value?.exists()) {
+          secIndexByDocId[idList[i]] = res.value.data() || {};
+        }
+      });
+    } catch {
+      // Non-fatal: proceed with in-memory student metadata
+    }
+  }
+
+  const pickSecEntry = (docId, key) => {
+    const candidates = [secIndexByDocId[docId], secIndexByDocId[stripSecSuffix(docId)]].filter(Boolean);
+    const normKey = String(key || '').trim().toUpperCase();
+    for (const mapObj of candidates) {
+      if (mapObj[key] && typeof mapObj[key] === 'object') return mapObj[key];
+      const byAdm = Object.values(mapObj).find(
+        v => v && typeof v === 'object' && String(v.admissionNo || v.admNo || '').trim().toUpperCase() === normKey
+      );
+      if (byAdm) return byAdm;
+    }
+    return {};
+  };
+
+  const studentMap = new Map();
+  const missingRegKeys = [];
+
+  filtered.forEach(st => {
+    const key = st.reg || st.admNo || '';
+    if (!key) return;
+    const secEntry = pickSecEntry(st.docId, key);
+    const resolvedRegNo = String(
+      st.regNo ||
+      secEntry.regNo || secEntry.registerNo || secEntry.reg_no || secEntry.universityRegNo ||
+      st.raw?.regNo || st.raw?.registerNo || st.raw?.reg_no || st.raw?.universityRegNo ||
+      ''
+    ).trim();
+
+    const entry = {
+      reg: st.reg || '',
+      regNo: resolvedRegNo,
+      admNo: st.admNo || secEntry.admissionNo || st.admissionNo || st.rollNo || st.reg || '',
+      admissionNo: st.admissionNo || secEntry.admissionNo || '',
+      rollNo: st.rollNo || '',
+      uid: st.uid || '',
+      name: st.name || allStudentNames[st.reg] || secEntry.name || '',
+      batch: st.batch || '',
+      section: st.docId?.split('_').find(p => p.startsWith('Sec-')) || '',
+      docId: st.docId || ''
+    };
+    studentMap.set(key, entry);
+    if (!resolvedRegNo) missingRegKeys.push({ key, entry });
+  });
+
+  // Fallback: check scoped student_index & users only for students still missing regNo
+  if (db && missingRegKeys.length > 0) {
+    try {
+      const idxResults = await Promise.allSettled(
+        missingRegKeys.map(({ key }) => getDoc(doc(db, 'student_index', sanitizeKey(key))))
+      );
+      const stillMissing = [];
+      const normStr = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+      idxResults.forEach((res, i) => {
+        const { key, entry } = missingRegKeys[i];
+        if (res.status === 'fulfilled' && res.value?.exists()) {
+          const idx = res.value.data() || {};
+          const candReg = String(idx.universityRegNo || idx.regNo || idx.registerNo || '').trim();
+          const sameDoc = idx.studentDocId && entry.docId && idx.studentDocId === entry.docId;
+          const deptOk = !idx.department || !department || isDeptMatch(idx.department, department);
+          const batchOk = !idx.batch || !entry.batch || idx.batch === entry.batch;
+          const nameOk = !idx.name || !entry.name || normStr(idx.name) === normStr(entry.name);
+          if (candReg && candReg !== key && (sameDoc || (deptOk && batchOk && nameOk))) {
+            entry.regNo = candReg;
+            return;
+          }
+        }
+        stillMissing.push({ key, entry });
+      });
+
+      if (stillMissing.length > 0) {
+        const uSnap = await getDocs(query(collection(db, 'users'), where('role', '==', 'student'))).catch(() => null);
+        if (uSnap && !uSnap.empty) {
+          const byAdm = new Map();
+          uSnap.forEach(uDoc => {
+            const u = uDoc.data() || {};
+            const adm = String(u.admissionNo || u.admNo || '').trim().toUpperCase();
+            const rNo = String(u.universityRegNo || u.regNo || u.registerNo || '').trim();
+            if (!adm || !rNo || rNo.toUpperCase() === adm) return;
+            if (department && u.department && !isDeptMatch(u.department, department)) return;
+            if (!byAdm.has(adm)) byAdm.set(adm, []);
+            byAdm.get(adm).push({ regNo: rNo, batch: u.batch || '', name: u.name || u.displayName || '' });
+          });
+
+          stillMissing.forEach(({ key, entry }) => {
+            const cands = byAdm.get(String(entry.admNo || key).trim().toUpperCase()) || [];
+            const match = cands.find(c =>
+              (!c.batch || !entry.batch || c.batch === entry.batch) &&
+              (!c.name || !entry.name || normStr(c.name) === normStr(entry.name))
+            ) || (cands.length === 1 && (!cands[0].batch || !entry.batch || cands[0].batch === entry.batch) ? cands[0] : null);
+            if (match?.regNo) entry.regNo = match.regNo;
+          });
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  return studentMap;
+}
+
+/**
+ * Resolves the handling faculty name(s) per subject strictly scoped to the selected class
+ * (programme, department, batch, academicYear, semester, section) from `subject_assignments`.
+ */
+export async function resolveIaClassFacultyMap({
+  db,
+  department = '',
+  programme = '',
+  batch = '',
+  academicYear = '',
+  semester = '',
+  section = '',
+  parseSubjectCode
+}) {
+  const facultyMap = {};
+  if (!db) return facultyMap;
+
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const selSemNum = semester ? (parseInt(String(semester).replace(/\D/g, ''), 10) || null) : null;
+  const targetProgNorm = norm(formatProgrammeKey(programme) || programme);
+  const targetBatchStart = String(batch || '').match(/(19|20)\d{2}/)?.[0] || '';
+  const targetAYNorm = norm(academicYear);
+  const targetSecNorm = norm(section);
+  const targetSecShort = targetSecNorm.replace(/^sec(?:tion)?/, '');
+
+  try {
+    const [assignSnap, userSnap] = await Promise.all([
+      getDocs(collection(db, 'subject_assignments')),
+      getDocs(collection(db, 'users'))
+    ]);
+
+    const userNames = {};
+    userSnap.forEach(d => {
+      const ud = d.data() || {};
+      userNames[d.id] = ud.facultyName || ud.displayName || ud.name || '';
+    });
+
+    const exactFacultySets = {};
+    const baseFallbackSets = {};
+
+    const addFaculty = (bucket, sCode, name) => {
+      if (!sCode || !name) return;
+      if (!bucket[sCode]) bucket[sCode] = new Set();
+      bucket[sCode].add(name);
+    };
+
+    assignSnap.forEach(d => {
+      const data = d.data() || {};
+      const docId = d.id;
+
+      // 1. Programme scope (when explicitly stored in _meta.programme)
+      if (targetProgNorm && data._meta?.programme && norm(data._meta.programme) !== targetProgNorm) {
+        return;
+      }
+
+      // 2. Department scope (dynamic via departmentRegistry)
+      if (department) {
+        const deptMatched = isDeptMatch(docId, department) ||
+          (data._meta?.department && isDeptMatch(data._meta.department, department));
+        if (!deptMatched) return;
+      }
+
+      // Strip trailing section suffix for batch/AY/semester matching
+      const secMatch = docId.match(/(?:^|_)(Sec-[A-Za-z0-9]+|Section-[A-Za-z0-9]+)$/i);
+      const docSec = secMatch ? secMatch[1] : '';
+      const idWithoutSec = secMatch ? docId.slice(0, secMatch.index) : docId;
+
+      // 3. Academic Year scope (supports 2026-2027, 2026_2027, 2026-27 regardless of batch format)
+      if (targetAYNorm) {
+        const ayMatchParts = String(academicYear || '').match(/(\d{4})[-_/](\d{2,4})/);
+        const ayVariants = [norm(academicYear)];
+        if (ayMatchParts) {
+          const y1 = ayMatchParts[1];
+          const y2Full = ayMatchParts[2].length === 2 ? `20${ayMatchParts[2]}` : ayMatchParts[2];
+          const y2Short = y2Full.slice(-2);
+          ayVariants.push(`${y1}${y2Full}`, `${y1}${y2Short}`);
+        }
+        const idNorm = norm(idWithoutSec);
+        const hasTargetAY = ayVariants.some(v => v && idNorm.includes(v));
+        const metaAY = data._meta?.academicYear || data._meta?.academic_year || '';
+        const metaHasTargetAY = metaAY && ayVariants.includes(norm(metaAY));
+        if (!hasTargetAY && !metaHasTargetAY) return;
+      }
+
+      // 4. Batch scope (supports "2026-2030", "26 Batch (2026-30)", "2026-30", etc.)
+      if (batch) {
+        const batchNorm = norm(batch);
+        const idNorm = norm(idWithoutSec);
+        const batchMeta = data._meta?.batch || '';
+        const batchEndMatch = String(batch || '').match(/\d{4}\s*[-_]\s*(\d{2,4})/);
+        const batchEnd2 = batchEndMatch ? batchEndMatch[1].slice(-2) : '';
+        const batchVariants = [batchNorm];
+        if (targetBatchStart && batchEnd2) {
+          batchVariants.push(`${targetBatchStart}20${batchEnd2}`, `${targetBatchStart}${batchEnd2}`);
+        }
+        const batchMatched = batchVariants.some(v => v && idNorm.includes(v)) ||
+          (batchMeta && (norm(batchMeta) === batchNorm || (targetBatchStart && batchMeta.includes(targetBatchStart))));
+        if (!batchMatched) return;
+      }
+
+      // 5. Semester scope (trailing number/token in idWithoutSec, e.g. "_1" or "_1st_Semester")
+      if (selSemNum != null) {
+        const tailMatch = idWithoutSec.match(/_(\d+)(?:st|nd|rd|th)?(?:_Semester)?$/i) || idWithoutSec.match(/_Sem(?:ester)?_?(\d+)$/i);
+        const docSemNum = tailMatch ? parseInt(tailMatch[1], 10) : (data._meta?.semester ? parseInt(String(data._meta.semester).replace(/\D/g, ''), 10) : null);
+        if (docSemNum != null && docSemNum !== selSemNum) return;
+      }
+
+      // 6. Section scope
+      const docSecNorm = norm(docSec);
+      const docSecShort = docSecNorm.replace(/^sec(?:tion)?/, '');
+      let isBaseFallback = false;
+      if (targetSecNorm) {
+        if (!docSecNorm) {
+          isBaseFallback = true;
+        } else if (docSecNorm !== targetSecNorm && docSecShort !== targetSecShort) {
+          return;
+        }
+      }
+
+      const targetBucket = isBaseFallback ? baseFallbackSets : exactFacultySets;
+      Object.entries(data).forEach(([uid, subs]) => {
+        if (Array.isArray(subs) && userNames[uid]) {
+          subs.forEach(s => {
+            const rawCode = parseSubjectCode ? parseSubjectCode(s) : String(s || '').trim();
+            if (rawCode) {
+              const cleanCode = String(rawCode).trim();
+              addFaculty(targetBucket, cleanCode, userNames[uid]);
+              const upperCode = cleanCode.toUpperCase();
+              if (upperCode !== cleanCode) addFaculty(targetBucket, upperCode, userNames[uid]);
+            }
+          });
+        }
+      });
+    });
+
+    Object.entries(exactFacultySets).forEach(([code, nameSet]) => {
+      if (nameSet.size > 0) facultyMap[code] = Array.from(nameSet).join(', ');
+    });
+    Object.entries(baseFallbackSets).forEach(([code, nameSet]) => {
+      if (!facultyMap[code] && nameSet.size > 0) {
+        facultyMap[code] = Array.from(nameSet).join(', ');
+      }
+    });
+  } catch (err) {
+    console.warn('Faculty map resolution error:', err);
+  }
+
+  return facultyMap;
+}
+
+/**
+ * Draws the 5-role official signature footer at the bottom of the IA Consolidation PDF report.
+ */
+export function drawIaReportSignatures(doc, margin = 8) {
+  if (!doc) return;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  let sigY = (doc.lastAutoTable?.finalY || 40) + 18;
+
+  if (sigY + 12 > pageHeight - margin) {
+    doc.addPage();
+    sigY = margin + 22;
+  }
+
+  const roles = ['Class Incharge', 'Academic Coordinator', 'HOD', 'Vice Principal', 'Principal'];
+  const contentWidth = pageWidth - margin * 2;
+  const colWidth = contentWidth / roles.length;
+
+  doc.setDrawColor(120, 120, 120);
+  doc.setLineWidth(0.25);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(30, 41, 59);
+
+  roles.forEach((label, idx) => {
+    const centerX = margin + colWidth * idx + colWidth / 2;
+    const lineHalf = Math.min(16, colWidth * 0.38);
+    doc.line(centerX - lineHalf, sigY, centerX + lineHalf, sigY);
+    doc.text(label, centerX, sigY + 4.5, { align: 'center' });
+  });
+}
+
+
+
 
 
 

@@ -1,7 +1,9 @@
-import React from "react";
+import React, { useState, useEffect } from "react";
 import { X, Printer, CheckCircle2 } from "lucide-react";
 import { formatProgDisplay, formatBatchDisplay, formatDepartmentDisplay } from "../lib/utils";
 import { normalizeStandardReceiptNo } from "../utils/feeAllocation";
+import { db } from "../firebase";
+import { doc, getDoc, updateDoc, collection, query, where, limit, getDocs } from "firebase/firestore";
 
 const cleanDeptName = (dept) => {
   if (!dept) return "";
@@ -127,33 +129,122 @@ export default function OfficialFeeReceiptModal({
     p.rawRecord?.orderId ||
     "";
 
+  // Clean Order ID: Always strips internal merchant prefixes (76980-, 76983-) and attempt sequence suffixes (-1, _1)
+  const rawOrderId =
+    p.orderId ||
+    p.rawRecord?.orderId ||
+    p.hdfcOrderId ||
+    p.rawRecord?.hdfcOrderId ||
+    "";
+  const cleanOrderId = rawOrderId
+    ? String(rawOrderId).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim()
+    : "";
+
+  const cleanGatewayTxId = gatewayTxId
+    ? String(gatewayTxId).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim()
+    : "";
+
+  const [originalPaymentDoc, setOriginalPaymentDoc] = useState(null);
+
+  useEffect(() => {
+    if (!open || !p) return;
+    const cleanId = cleanOrderId || (p.orderId ? String(p.orderId).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").trim() : "") || p.refNo;
+    if (!cleanId && !p.receiptNo) return;
+
+    let isMounted = true;
+    const fetchOriginal = async () => {
+      try {
+        let pData = null;
+        // 1. Direct getDoc by cleanId
+        if (cleanId) {
+          const paySnap = await getDoc(doc(db, "fee_payments", cleanId));
+          if (paySnap.exists()) {
+            pData = paySnap.data();
+          }
+        }
+        // 2. Query fee_payments by orderId variations if not found directly
+        if (!pData && cleanId) {
+          const qSnap = await getDocs(
+            query(
+              collection(db, "fee_payments"),
+              where("orderId", "in", [cleanId, `76980-${cleanId}`, `${cleanId}-1`, `76980-${cleanId}-1`]),
+              limit(1)
+            )
+          );
+          if (!qSnap.empty) {
+            pData = qSnap.docs[0].data();
+          }
+        }
+        // 3. Query fee_payments by receiptNo
+        if (!pData && p.receiptNo) {
+          const rSnap = await getDocs(
+            query(collection(db, "fee_payments"), where("receiptNo", "==", p.receiptNo), limit(1))
+          );
+          if (!rSnap.empty) {
+            pData = rSnap.docs[0].data();
+          }
+        }
+
+        if (pData && isMounted) {
+          setOriginalPaymentDoc(pData);
+          // If the receipt document stored paymentDate was mistakenly set to the verification timestamp, heal it
+          if (p.id && pData.createdAt) {
+            updateDoc(doc(db, "fee_receipts", p.id), { paymentDate: pData.createdAt }).catch(() => {});
+          }
+        }
+      } catch (err) {
+        console.warn("Could not fetch original fee_payments record:", err);
+      }
+    };
+    fetchOriginal();
+    return () => { isMounted = false; };
+  }, [open, p, cleanOrderId]);
+
   let txId = "—";
   if (isDueDemand) {
     txId = p.demandRef || `DEM-${resolvedReg}-${Date.now().toString(36).toUpperCase()}`;
+  } else if (isGateway && (cleanOrderId || cleanGatewayTxId)) {
+    txId = (cleanOrderId || cleanGatewayTxId).toUpperCase();
   } else if (isUpi && resolvedUpiRef) {
-    txId = resolvedUpiRef;
-  } else if (isGateway && gatewayTxId) {
-    txId = gatewayTxId;
-  } else if (resolvedUpiRef) {
-    txId = resolvedUpiRef;
-  } else if (gatewayTxId) {
-    txId = gatewayTxId;
+    txId = String(resolvedUpiRef).toUpperCase();
+  } else if (cleanOrderId) {
+    txId = cleanOrderId.toUpperCase();
+  } else if (cleanGatewayTxId) {
+    txId = cleanGatewayTxId.toUpperCase();
   } else if (p.remarks && !p.remarks.toLowerCase().includes("admission application")) {
-    txId = p.remarks;
+    txId = String(p.remarks).toUpperCase();
   } else if (p.orderId) {
-    txId = p.orderId;
+    txId = String(p.orderId).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase();
   }
+  if (txId && txId !== "—") txId = String(txId).toUpperCase().trim();
 
-  // Clean Order ID for receipt number fallback
-  const cleanOrderId = (p.orderId || p.rawRecord?.orderId || "")
-    ? String(p.orderId || p.rawRecord?.orderId).replace(/^7698[03]-/, "").replace(/-\d+$/, "")
-    : "";
-
-  // Date and Time resolution
+  // Date and Time resolution: For online / gateway transactions, createdAt is the exact timestamp when the payment order occurred
   const effectiveDate = (() => {
-    const raw = p.paymentDate || p.createdAt || p.verifiedAt || p.paidDate || p.demandDate;
+    const origPay = originalPaymentDoc || p.rawRecord;
+    const isOnline = Boolean(
+      isGateway ||
+      p.isOnline ||
+      p.mode === "gateway" ||
+      p.hdfcOrderId ||
+      origPay?.isOnline ||
+      origPay?.hdfcOrderId ||
+      (typeof p.orderId === "string" && p.orderId.startsWith("FEE")) ||
+      (typeof origPay?.orderId === "string" && origPay.orderId.startsWith("FEE"))
+    );
+
+    let raw;
+    if (origPay?.createdAt) {
+      raw = origPay.createdAt;
+    } else if (isOnline && (p.createdAt || p.rawRecord?.createdAt)) {
+      raw = p.createdAt || p.rawRecord?.createdAt;
+    } else {
+      raw = p.paymentDate || p.createdAt || p.paidDate || p.verifiedAt || p.demandDate;
+    }
+
     if (!raw) return new Date();
     if (raw.toDate) return raw.toDate();
+    if (raw.seconds) return new Date(raw.seconds * 1000);
+    if (raw._seconds) return new Date(raw._seconds * 1000);
     const d = new Date(raw);
     return isNaN(d.getTime()) ? new Date() : d;
   })();
@@ -394,7 +485,7 @@ export default function OfficialFeeReceiptModal({
                         ? "UPI UTR / Ref:"
                         : "Order / Txn ID:"}{" "}
                   </span>
-                  <span className="font-mono font-semibold text-slate-900">{txId}</span>
+                  <span className="font-mono font-semibold text-slate-900 uppercase">{txId}</span>
                 </div>
               </div>
 

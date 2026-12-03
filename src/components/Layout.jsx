@@ -94,6 +94,7 @@ const allPossibleItems = [
   { id: "vision_and_mission", icon: Target, label: "Vision and Mission", path: "/vision_and_mission" },
   { id: "academic-calendar", icon: Calendar, label: "Academic Calendar", path: "/academic-calendar" },
   { id: "attendance", icon: CheckCircle2, label: "Attendance", path: "/attendance" },
+  { id: "survey", icon: ClipboardList, label: "Survey", path: "/survey" },
   { id: "timetable-creation", icon: Calendar, label: "Time Table Creation", path: "/timetable-creation" },
   // { id: "regulation-formation", icon: Settings2, label: "Regulation Formation", path: "/regulation-formation" },
   { id: "co-po", icon: Network, label: "CO-PO Mapping", path: "/co-po" },
@@ -215,7 +216,7 @@ const modules = [
     id: "academics",
     label: "Academics",
     icon: BookOpen,
-    itemIds: ["academic-calendar", "attendance", "course-bank", "course-enrolment", "hod-role-configuration", "upload", "timetable-creation"]
+    itemIds: ["academic-calendar", "attendance", "survey", "course-bank", "course-enrolment", "hod-role-configuration", "upload", "timetable-creation"]
   },
   {
     id: "config",
@@ -608,8 +609,11 @@ export default function Layout({ children, title }) {
       return Array.from(adminPerms);
     }
     if (userRole === 'HOD' && hasAssignments) {
-      const merged = new Set([...(rolePermissions || []), ...(facultyPermissions || [])]);
+      const merged = new Set([...(rolePermissions || []), ...(facultyPermissions || []), 'survey']);
       return Array.from(merged);
+    }
+    if (['Faculty', 'HOD', 'Academic Coordinator'].includes(userRole)) {
+      return Array.from(new Set([...(rolePermissions || []), 'survey']));
     }
     return rolePermissions || [];
   })();

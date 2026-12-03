@@ -60,7 +60,7 @@ export default function AcademicCalendar() {
   const [semesterConfigs, setSemesterConfigs] = useState([]);
   const [showSemesterForm, setShowSemesterForm] = useState(false);
   const [editingSemesterId, setEditingSemesterId] = useState(null);
-  const [semesterForm, setSemesterForm] = useState({ programme: '', batches: [], semesterType: 'Odd', startDate: '', endDate: '' });
+  const [semesterForm, setSemesterForm] = useState({ programme: '', batches: [], semesterType: 'Odd', startDate: '', endDate: '', attendanceStartDate: '', attendanceEndDate: '' });
   const [existingBatches, setExistingBatches] = useState([]);
   const { departments: PROGRAMME_DEPARTMENTS, durations } = useDepartments();
   const { batchRegulations } = useRegulations();
@@ -312,11 +312,25 @@ export default function AcademicCalendar() {
   const handleSaveSemesterConfig = async () => {
     if (!semesterForm.programme || semesterForm.batches.length === 0 || !semesterForm.startDate || !semesterForm.endDate) return;
     if (new Date(semesterForm.endDate) < new Date(semesterForm.startDate)) {
-      alert("End date cannot be before start date.");
+      alert("Semester end date cannot be before semester start date.");
+      return;
+    }
+    const attStart = semesterForm.attendanceStartDate || semesterForm.startDate;
+    const attEnd = semesterForm.attendanceEndDate || semesterForm.endDate;
+    if (new Date(attEnd) < new Date(attStart)) {
+      alert("Attendance end date cannot be before attendance start date.");
+      return;
+    }
+    if (attStart < semesterForm.startDate || attEnd > semesterForm.endDate) {
+      alert("Attendance range must be within the configured Semester Start & End dates.");
       return;
     }
     const academicYear = computeAcademicYear(semesterForm.semesterType, semesterForm.startDate);
     const semesterNumber = computeSemesterNumber(semesterForm.batches[0], semesterForm.semesterType, semesterForm.startDate);
+    const batchSemesters = {};
+    semesterForm.batches.forEach(b => {
+      batchSemesters[b] = computeSemesterNumber(b, semesterForm.semesterType, semesterForm.startDate);
+    });
     const data = {
       programme: formatProgrammeKey(semesterForm.programme),
       programmeDisplay: semesterForm.programme,
@@ -324,8 +338,11 @@ export default function AcademicCalendar() {
       semesterType: semesterForm.semesterType,
       startDate: semesterForm.startDate,
       endDate: semesterForm.endDate,
+      attendanceStartDate: attStart,
+      attendanceEndDate: attEnd,
       academicYear,
       semesterNumber,
+      batchSemesters,
     };
     try {
       if (editingSemesterId) {
@@ -338,7 +355,7 @@ export default function AcademicCalendar() {
     }
     setShowSemesterForm(false);
     setEditingSemesterId(null);
-    setSemesterForm({ programme: '', batches: [], semesterType: 'Odd', startDate: '', endDate: '' });
+    setSemesterForm({ programme: '', batches: [], semesterType: 'Odd', startDate: '', endDate: '', attendanceStartDate: '', attendanceEndDate: '' });
   };
 
   const handleDeleteSemesterConfig = async (id) => {
@@ -384,7 +401,7 @@ export default function AcademicCalendar() {
               <p className="text-xs text-zinc-400 font-medium mt-1">Define active semesters with date ranges</p>
             </div>
             <button
-              onClick={() => { setShowSemesterForm(true); setEditingSemesterId(null); setSemesterForm({ programme: '', batches: [], semesterType: 'Odd', startDate: '', endDate: '' }); }}
+              onClick={() => { setShowSemesterForm(true); setEditingSemesterId(null); setSemesterForm({ programme: '', batches: [], semesterType: 'Odd', startDate: '', endDate: '', attendanceStartDate: '', attendanceEndDate: '' }); }}
               className="inline-flex items-center gap-2 bg-[#120c7a] text-white px-5 py-2.5 rounded-2xl font-bold text-sm hover:bg-blue-800 transition-all shadow-lg"
             >
               <Plus size={16} /> Add Semester
@@ -417,7 +434,9 @@ export default function AcademicCalendar() {
                       <span className="text-zinc-300">•</span>
                       <span className={cfg.semesterType === 'Odd' ? 'text-blue-500' : 'text-orange-500'}>{cfg.semesterType}</span>
                       <span className="text-zinc-300">•</span>
-                      <span>{cfg.startDate} → {cfg.endDate}</span>
+                      <span>Sem: {cfg.startDate} → {cfg.endDate}</span>
+                      <span className="text-zinc-300">•</span>
+                      <span className="text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-100">Att: {cfg.attendanceStartDate || cfg.startDate} → {cfg.attendanceEndDate || cfg.endDate}</span>
                     </p>
                   </div>
                 </div>
@@ -431,6 +450,8 @@ export default function AcademicCalendar() {
                         semesterType: cfg.semesterType || 'Odd',
                         startDate: cfg.startDate || '',
                         endDate: cfg.endDate || '',
+                        attendanceStartDate: cfg.attendanceStartDate || cfg.startDate || '',
+                        attendanceEndDate: cfg.attendanceEndDate || cfg.endDate || '',
                       });
                       setShowSemesterForm(true);
                     }}
@@ -518,21 +539,53 @@ export default function AcademicCalendar() {
                     </select>
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[10px] font-black text-zinc-400 uppercase tracking-widest ml-1">Start Date</label>
+                    <label className="text-[10px] font-black text-zinc-400 uppercase tracking-widest ml-1">Semester Start Date</label>
                     <input
                       type="date"
                       value={semesterForm.startDate}
-                      onChange={e => setSemesterForm({ ...semesterForm, startDate: e.target.value })}
+                      onChange={e => setSemesterForm(prev => ({
+                        ...prev,
+                        startDate: e.target.value,
+                        attendanceStartDate: prev.attendanceStartDate || e.target.value
+                      }))}
                       className="w-full bg-zinc-50 border-none rounded-2xl px-4 py-3 font-bold text-zinc-700 focus:ring-2 focus:ring-blue-500 outline-none"
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[10px] font-black text-zinc-400 uppercase tracking-widest ml-1">End Date</label>
+                    <label className="text-[10px] font-black text-zinc-400 uppercase tracking-widest ml-1">Semester End Date</label>
                     <input
                       type="date"
                       value={semesterForm.endDate}
-                      onChange={e => setSemesterForm({ ...semesterForm, endDate: e.target.value })}
+                      onChange={e => setSemesterForm(prev => ({
+                        ...prev,
+                        endDate: e.target.value,
+                        attendanceEndDate: prev.attendanceEndDate || e.target.value
+                      }))}
                       className="w-full bg-zinc-50 border-none rounded-2xl px-4 py-3 font-bold text-zinc-700 focus:ring-2 focus:ring-blue-500 outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-emerald-50/50 p-3.5 rounded-2xl border border-emerald-100">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-emerald-700 uppercase tracking-widest ml-1">Attendance Start Date (Within Semester)</label>
+                    <input
+                      type="date"
+                      min={semesterForm.startDate || undefined}
+                      max={semesterForm.endDate || undefined}
+                      value={semesterForm.attendanceStartDate}
+                      onChange={e => setSemesterForm({ ...semesterForm, attendanceStartDate: e.target.value })}
+                      className="w-full bg-white border border-emerald-200 rounded-2xl px-4 py-3 font-bold text-emerald-800 focus:ring-2 focus:ring-emerald-500 outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-emerald-700 uppercase tracking-widest ml-1">Attendance End Date (Classes Close Before Exams)</label>
+                    <input
+                      type="date"
+                      min={semesterForm.attendanceStartDate || semesterForm.startDate || undefined}
+                      max={semesterForm.endDate || undefined}
+                      value={semesterForm.attendanceEndDate}
+                      onChange={e => setSemesterForm({ ...semesterForm, attendanceEndDate: e.target.value })}
+                      className="w-full bg-white border border-emerald-200 rounded-2xl px-4 py-3 font-bold text-emerald-800 focus:ring-2 focus:ring-emerald-500 outline-none"
                     />
                   </div>
                 </div>

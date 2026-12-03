@@ -1,8 +1,8 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { db, auth } from "../firebase";
-import { doc, collection, onSnapshot, getDoc, getDocs, query, where, updateDoc } from "firebase/firestore";
+import { doc, collection, onSnapshot, getDoc, getDocs, query, where, updateDoc, setDoc } from "firebase/firestore";
 import { onAuthStateChanged } from "firebase/auth";
-import { Search, X, Users, AlertCircle, Eye, Pencil, Save, ToggleLeft, ToggleRight, Loader2, User, Phone, MapPin, BookOpen, Award, Heart, ChevronDown, ChevronRight } from "lucide-react";
+import { Search, X, Users, AlertCircle, Eye, Pencil, Save, ToggleLeft, ToggleRight, Loader2, User, Phone, MapPin, BookOpen, Award, Heart, ChevronDown, ChevronRight, CheckCircle2 } from "lucide-react";
 import Layout from "../components/Layout";
 import { formatProgDisplay, sanitizeKey, formatProgrammeKey, isMasterOrAdmin } from "../lib/utils";
 import { getSeatConfigurationsRealtime } from "../services/seatService";
@@ -222,6 +222,11 @@ export default function StudentManagement() {
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [sameAsPresent, setSameAsPresent] = useState(false);
   const [quotaOptions, setQuotaOptions] = useState([]);
+  const [toast, setToast] = useState({ show: false, message: "", type: "success" });
+  const showToast = (message, type = "success") => {
+    setToast({ show: true, message, type });
+    setTimeout(() => setToast({ show: false, message: "", type: "success" }), 4000);
+  };
   const profileUnsubRef = useRef(null);
   const editingRef = useRef(false);
 
@@ -354,8 +359,28 @@ export default function StudentManagement() {
   const saveEdit = async () => {
     if (!profileStudent) return;
     try {
-      await updateDoc(doc(db, "users", profileStudent.uid), editData);
-      if (profileStudentDocId && profileStudent.regNo) {
+      const cleanEditData = {};
+      Object.entries(editData).forEach(([k, v]) => {
+        if (v !== undefined) cleanEditData[k] = v;
+      });
+
+      // 1. Update users document (setDoc merge prevents non-existent doc failure)
+      if (profileStudent.uid) {
+        await setDoc(doc(db, "users", profileStudent.uid), cleanEditData, { merge: true });
+      }
+
+      // 2. Resolve target document in students collection
+      const targetReg = profileStudent.regNo || editData.regNo;
+      let sDocId = profileStudentDocId;
+      if (!sDocId && (editData.batch || profileStudent.batch) && (editData.department || profileStudent.department)) {
+        const b = editData.batch || profileStudent.batch;
+        const p = editData.programme || profileStudent.programme || 'UG';
+        const d = editData.department || profileStudent.department;
+        const progKey = formatProgrammeKey(p);
+        sDocId = `${sanitizeKey(b)}_${progKey}_${sanitizeKey(d)}`;
+      }
+
+      if (sDocId && targetReg) {
         const extra = {};
         PROFILE_SECTIONS.forEach(sec => sec.fields.forEach(f => {
           const v = editingProfileData[f.key];
@@ -372,22 +397,50 @@ export default function StudentManagement() {
           });
           extra._sameAsPresent = 'true';
         }
-        const studentRef = doc(db, 'students', profileStudentDocId);
+
+        const studentRef = doc(db, 'students', sDocId);
         const sSnap = await getDoc(studentRef);
         const existing = sSnap.exists() ? sSnap.data() : {};
-        await updateDoc(studentRef, {
+
+        // Update student in students array if existing
+        let updatedStudentsArray = existing.students;
+        if (Array.isArray(existing.students)) {
+          updatedStudentsArray = existing.students.map(st => {
+            const stReg = st.regNo || st.reg || st.rollNo;
+            if (stReg === targetReg) {
+              return {
+                ...st,
+                ...cleanEditData,
+                name: cleanEditData.displayName || cleanEditData.studentName || st.name || st.displayName,
+                studentName: cleanEditData.displayName || cleanEditData.studentName || st.studentName || st.name
+              };
+            }
+            return st;
+          });
+        }
+
+        const studentPayload = {
           _student_data: {
             ...(existing._student_data || {}),
-            [profileStudent.regNo]: { ...(existing._student_data?.[profileStudent.regNo] || {}), ...extra }
+            [targetReg]: { ...(existing._student_data?.[targetReg] || {}), ...extra }
           }
-        });
+        };
+        if (updatedStudentsArray) studentPayload.students = updatedStudentsArray;
+        if (cleanEditData.displayName) studentPayload[targetReg] = cleanEditData.displayName;
+
+        await setDoc(studentRef, studentPayload, { merge: true });
         setStudentProfileData({ ...editingProfileData });
       }
-      setStudents(prev => prev.map(s => s.uid === profileStudent.uid ? { ...s, ...editData } : s));
-      setProfileStudent(prev => ({ ...prev, ...editData }));
+
+      setStudents(prev => prev.map(s => s.uid === profileStudent.uid ? { ...s, ...cleanEditData } : s));
+      setProfileStudent(prev => ({ ...prev, ...cleanEditData }));
       setEditing(false);
       editingRef.current = false;
-    } catch (err) { console.error("Save error:", err); }
+      showToast("Student profile updated successfully!", "success");
+    } catch (err) {
+      console.error("Save error:", err);
+      showToast("Failed to save profile: " + (err.message || "Unknown error"), "error");
+    }
   };
 
   if (loading) {
@@ -414,6 +467,16 @@ export default function StudentManagement() {
 
   return (
     <Layout title="Student Management">
+      {toast.show && (
+        <div className={`fixed top-20 left-1/2 -translate-x-1/2 z-[150] px-6 py-3 rounded-2xl shadow-2xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 ${
+          toast.type === "success"
+            ? "bg-emerald-950 text-emerald-100 border border-emerald-700"
+            : "bg-red-950 text-red-100 border border-red-700"
+        }`}>
+          {toast.type === "success" ? <CheckCircle2 size={18} className="text-emerald-400" /> : <AlertCircle size={18} className="text-red-400" />}
+          <span className="font-bold text-xs">{toast.message}</span>
+        </div>
+      )}
       <div className="p-4 md:p-8 w-full space-y-6">
         <div className="mb-8 flex flex-col md:flex-row md:items-end md:justify-between gap-4">
           <div className="flex items-center gap-4 flex-1">

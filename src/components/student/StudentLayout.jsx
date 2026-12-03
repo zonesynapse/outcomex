@@ -27,6 +27,7 @@ const studentMenuItems = [
   { id: "qpapers", icon: FileText, label: "Question Papers", path: "/student/question-papers" },
   { id: "calendar", icon: CalendarDays, label: "Academic Calendar", path: "/student/calendar" },
   { id: "courses", icon: ClipboardList, label: "Course Registration", path: "/student/courses" },
+  { id: "surveys", icon: FileCheck, label: "Surveys", path: "/student/surveys" },
   { id: "library", icon: Library, label: "Library", path: "/student/library" },
   { id: "placement", icon: Briefcase, label: "Placement", path: "/student/placement" },
   { id: "step", icon: Award, label: "STEP Activity Points", path: "/student/step" },
@@ -58,6 +59,27 @@ export default function StudentLayout({ children, title }) {
           if (snap.exists()) {
             const data = snap.data();
             setUserData(data);
+
+            // Auto-sync University Register Number if uploaded in Reports -> Student Namelist after account creation
+            if (data.role === "Student" && data.regNo) {
+              try {
+                const cleanKey = String(data.regNo).trim().replace(/[.#$[\]/ ]/g, '_');
+                const idxSnap = await getDoc(doc(db, "student_index", cleanKey));
+                if (idxSnap.exists()) {
+                  const idxData = idxSnap.data();
+                  const mappedReg = idxData.regNo ? String(idxData.regNo).trim() : "";
+                  const mappedAdm = idxData.admissionNo ? String(idxData.admissionNo).trim() : (data.admissionNo || data.regNo);
+                  if (mappedReg && mappedReg !== data.regNo) {
+                    await setDoc(doc(db, "users", currentUser.uid), {
+                      regNo: mappedReg,
+                      admissionNo: mappedAdm,
+                      universityRegNo: mappedReg,
+                      linkedIds: Array.from(new Set([mappedAdm, mappedReg].filter(Boolean)))
+                    }, { merge: true });
+                  }
+                }
+              } catch (_) {}
+            }
 
             if (data.role === "Student" && data.regNo && (!data.studentName || data.studentName === "" || !data.department || data.department === "unknown" || data.department === "")) {
               try {

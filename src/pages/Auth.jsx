@@ -247,39 +247,14 @@ export default function Auth() {
         createdUser = userCredential.user;
         await updateProfile(createdUser, { displayName: sanitizedSName });
 
-        // Step 2: Check if register number or email is already taken by another account
-        const existingRegQuery = query(collection(db, "users"), where("regNo", "==", sanitizedRegNo));
-        const existingRegSnap = await getDocs(existingRegQuery);
-        if (!existingRegSnap.empty) {
-          const staleUser = existingRegSnap.docs[0];
-          const staleEmail = staleUser.data().email || '';
-          const methods = staleEmail ? await fetchSignInMethodsForEmail(auth, staleEmail) : [];
-          if (methods.length > 0) {
-            await createdUser.delete();
-            setError("This Reg No./ Admission No. is already registered. Please login.");
-            setLoading(false);
-            return;
-          }
-        }
-        const existingEmailQuery = query(collection(db, "users"), where("email", "==", studentEmail));
-        const existingEmailSnap = await getDocs(existingEmailQuery);
-        if (!existingEmailSnap.empty) {
-          const staleEmailDoc = existingEmailSnap.docs[0];
-          const staleEmail = staleEmailDoc.data().email || '';
-          const methods = staleEmail ? await fetchSignInMethodsForEmail(auth, staleEmail) : [];
-          if (methods.length > 0) {
-            await createdUser.delete();
-            setError("This Email is already registered. Please login or use a different email.");
-            setLoading(false);
-            return;
-          }
-        }
-
-        // Step 3: Validate regNo/admissionNo exists in records
+        // Step 2: Resolve regNo / admissionNo from records FIRST so we know BOTH IDs
         let foundBatch = null;
         let foundName = "";
         let foundDept = "";
         let foundProg = "";
+        let foundSection = "";
+        let resolvedAdmNo = "";
+        let resolvedRegNo = "";
 
         const idxRef = doc(db, 'student_index', sanitizeKey(sanitizedRegNo));
         const idxSnap = await getDoc(idxRef);
@@ -287,13 +262,30 @@ export default function Auth() {
           const idxData = idxSnap.data();
           foundBatch = idxData.batch || null;
           foundName = idxData.name || "";
+          foundSection = idxData.section || "";
+          resolvedAdmNo = idxData.admissionNo || "";
+          resolvedRegNo = idxData.regNo || "";
           if (idxData.studentDocId) {
             const parsed = parseStudentDocId(idxData.studentDocId, Object.keys(PROGRAMME_DEPARTMENTS));
             foundDept = parsed.department;
             foundProg = parsed.programme;
           }
-        } else {
-          // Fallback 1: check students collection for namelists or section-assigned admissions
+          // If student_index didn't have regNo yet, check the studentDocId's _regNos
+          if (idxData.studentDocId && (!resolvedRegNo || !resolvedAdmNo)) {
+            try {
+              const sDocSnap = await getDoc(doc(db, "students", idxData.studentDocId));
+              if (sDocSnap.exists()) {
+                const sData = sDocSnap.data();
+                const regNos = sData._regNos || {};
+                if (!resolvedAdmNo && sData[sanitizedRegNo]) resolvedAdmNo = sanitizedRegNo;
+                if (resolvedAdmNo && regNos[resolvedAdmNo]) resolvedRegNo = String(regNos[resolvedAdmNo]).trim();
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (!foundBatch) {
+          // Fallback 1: check students collection (by admissionNo key OR by _regNos value)
           const progKey = sanitizeKey(formatProgrammeKey(studentProgramme));
           const batchKey = sanitizeKey(studentBatch);
           const prefix = `${batchKey}_${progKey}_`;
@@ -301,13 +293,27 @@ export default function Auth() {
           for (const d of allStudentsSnap.docs) {
             if (!d.id.startsWith(prefix)) continue;
             const sData = d.data();
-            if (sData && typeof sData === 'object' && sanitizedRegNo in sData && !sanitizedRegNo.startsWith('_')) {
+            if (!sData || typeof sData !== 'object') continue;
+
+            let matchedAdmKey = "";
+            if (sanitizedRegNo in sData && !sanitizedRegNo.startsWith('_')) {
+              matchedAdmKey = sanitizedRegNo;
+            } else if (sData._regNos && typeof sData._regNos === 'object') {
+              const foundEntry = Object.entries(sData._regNos).find(
+                ([, rVal]) => String(rVal || '').trim().toLowerCase() === sanitizedRegNo.toLowerCase()
+              );
+              if (foundEntry) matchedAdmKey = foundEntry[0];
+            }
+
+            if (matchedAdmKey) {
               foundBatch = studentBatch;
-              const raw = sData[sanitizedRegNo];
+              const raw = sData[matchedAdmKey];
               foundName = (raw !== null && typeof raw === 'object') ? (raw.name || '') : String(raw || '');
               const parsed = parseStudentDocId(d.id, Object.keys(PROGRAMME_DEPARTMENTS));
               foundDept = parsed.department;
               foundProg = parsed.programme;
+              resolvedAdmNo = matchedAdmKey;
+              resolvedRegNo = (sData._regNos && sData._regNos[matchedAdmKey]) ? String(sData._regNos[matchedAdmKey]).trim() : "";
               break;
             }
           }
@@ -324,6 +330,7 @@ export default function Auth() {
                 const parsed = parseStudentDocId(d.id, Object.keys(PROGRAMME_DEPARTMENTS));
                 foundDept = parsed.department;
                 foundProg = parsed.programme;
+                resolvedAdmNo = sanitizedRegNo;
                 break;
               }
             }
@@ -343,20 +350,59 @@ export default function Auth() {
           return;
         }
 
+        // Step 3: Enforce ONE account per student across BOTH Admission No and Register No!
+        const candidateIds = Array.from(new Set([sanitizedRegNo, resolvedAdmNo, resolvedRegNo].filter(Boolean)));
+        for (const cid of candidateIds) {
+          const qByReg = await getDocs(query(collection(db, "users"), where("regNo", "==", cid)));
+          const qByAdm = await getDocs(query(collection(db, "users"), where("admissionNo", "==", cid)));
+          const qByLinked = await getDocs(query(collection(db, "users"), where("linkedIds", "array-contains", cid)));
+          const matchedUsers = [...qByReg.docs, ...qByAdm.docs, ...qByLinked.docs];
+          for (const staleUser of matchedUsers) {
+            const staleEmail = staleUser.data().email || '';
+            const methods = staleEmail ? await fetchSignInMethodsForEmail(auth, staleEmail) : [];
+            if (methods.length > 0) {
+              await createdUser.delete();
+              setError("An account is already registered for this student (with Reg No. or Admission No.). Only one account is allowed. Please login.");
+              setLoading(false);
+              return;
+            }
+          }
+        }
+
+        const existingEmailQuery = query(collection(db, "users"), where("email", "==", studentEmail));
+        const existingEmailSnap = await getDocs(existingEmailQuery);
+        if (!existingEmailSnap.empty) {
+          const staleEmailDoc = existingEmailSnap.docs[0];
+          const staleEmail = staleEmailDoc.data().email || '';
+          const methods = staleEmail ? await fetchSignInMethodsForEmail(auth, staleEmail) : [];
+          if (methods.length > 0) {
+            await createdUser.delete();
+            setError("This Email is already registered. Please login or use a different email.");
+            setLoading(false);
+            return;
+          }
+        }
+
         const finalName = foundName || sanitizedSName || "Student";
         const finalDept = foundDept || studentDepartment || "unknown";
         const finalProg = foundProg || studentProgramme;
+        const primaryRegNo = resolvedRegNo || resolvedAdmNo || sanitizedRegNo;
+        const primaryAdmNo = resolvedAdmNo || sanitizedRegNo;
 
-        // Step 4: Write user doc with isApproved immediately
+        // Step 4: Write user doc with isApproved immediately (always prefer Register No as regNo if mapped)
         await setDoc(doc(db, "users", createdUser.uid), {
           uid: createdUser.uid,
           email: studentEmail,
-          regNo: sanitizedRegNo,
+          regNo: primaryRegNo,
+          admissionNo: primaryAdmNo,
+          universityRegNo: resolvedRegNo || "",
+          linkedIds: candidateIds,
           studentName: finalName,
           displayName: finalName,
           programme: finalProg,
           department: finalDept,
           batch: studentBatch,
+          section: foundSection || "",
           role: "Student",
           isApproved: true,
           createdAt: new Date().toISOString()

@@ -211,9 +211,31 @@ export const parseStudentDoc = (docId, data) => {
   return { batch, department, programme, section };
 };
 
+export function getCleanGatewayOrderId(orderId) {
+  if (!orderId) return "";
+  return String(orderId).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim();
+}
+
 export function getPaymentDateObj(payment) {
   if (!payment) return null;
-  const raw = payment.paymentDate || payment.paidAt || payment.appliedAt || payment.createdAt || payment.verifiedAt || payment.timestamp || payment.date || payment.paidAtIso || payment.isoTimestamp || payment.paidDate;
+  // For online / gateway payments, createdAt represents the exact timestamp when the transaction occurred at the gateway
+  const isOnline = Boolean(
+    payment.isOnline ||
+    payment.mode === "gateway" ||
+    payment.hdfcOrderId ||
+    payment.rawRecord?.isOnline ||
+    payment.rawRecord?.hdfcOrderId ||
+    (typeof payment.orderId === "string" && payment.orderId.startsWith("FEE")) ||
+    (typeof payment.rawRecord?.orderId === "string" && payment.rawRecord.orderId.startsWith("FEE"))
+  );
+
+  let raw;
+  if (isOnline && (payment.createdAt || payment.rawRecord?.createdAt)) {
+    raw = payment.createdAt || payment.rawRecord?.createdAt;
+  } else {
+    raw = payment.paymentDate || payment.paidAt || payment.appliedAt || payment.createdAt || payment.timestamp || payment.date || payment.verifiedAt || payment.paidAtIso || payment.isoTimestamp || payment.paidDate;
+  }
+
   if (!raw) return null;
   if (raw.toDate) return raw.toDate();
   if (raw.seconds) return new Date(raw.seconds * 1000);
@@ -301,6 +323,31 @@ export function getPaymentAcademicYear(payment, configs = []) {
 }
 
 /**
+ * Resolves the Academic Year for a payment strictly by Date of Payment against
+ * Fee Audit Ranges (fee_semester_config) for Fee Reports & Auditing.
+ * Completely independent of semester_config (Academic Calendar).
+ */
+export function getPaymentAuditAcademicYear(payment, feeAuditRanges = []) {
+  if (!payment) return "";
+  const pDate = getPaymentDateObj(payment);
+  if (Array.isArray(feeAuditRanges) && feeAuditRanges.length > 0) {
+    if (pDate && !isNaN(pDate.getTime())) {
+      const pad = (n) => String(n).padStart(2, "0");
+      const dateStr = `${pDate.getFullYear()}-${pad(pDate.getMonth() + 1)}-${pad(pDate.getDate())}`;
+      const matchingAudit = feeAuditRanges.find(cfg => {
+        if (!cfg.startDate || !cfg.endDate || !cfg.academicYear) return false;
+        return dateStr >= cfg.startDate && dateStr <= cfg.endDate;
+      });
+      if (matchingAudit?.academicYear) {
+        return matchingAudit.academicYear.trim();
+      }
+    }
+    return "";
+  }
+  return getPaymentAcademicYear(payment, []);
+}
+
+/**
  * Resolves the payment mode / gateway for a transaction:
  * - Accurately identifies HDFC SmartGateway transactions (hdfcOrderId, hdfcStatus, gatewayResponse, FEEM... orders, isOnline)
  * - Identifies Demand Draft (DD), UPI, Cash, Cheque, Online Netbanking
@@ -369,6 +416,7 @@ export default function FeeDashboard() {
   const [feeConfigs, setFeeConfigs] = useState([]);
   const [openingDues, setOpeningDues] = useState([]);
   const [semesterConfigs, setSemesterConfigs] = useState([]);
+  const [feeAuditRanges, setFeeAuditRanges] = useState([]);
   const [selectedAcademicYear, setSelectedAcademicYear] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -412,6 +460,7 @@ export default function FeeDashboard() {
         const data = d.data || {};
         const { batch, department, programme, section } = parseStudentDoc(d.id, data);
         const studentDataMap = data._student_data || {};
+        const regNosMap = data._regNos || {};
 
         Object.entries(data).forEach(([k, val]) => {
           if (k.startsWith("_") || k === "id") return;
@@ -419,6 +468,8 @@ export default function FeeDashboard() {
           if (!reg) return;
           const regKey = reg.toUpperCase();
           const extra = studentDataMap[reg] || {};
+          const mappedRegNo = (regNosMap[reg] ? String(regNosMap[reg]).trim() : "") || extra.regNo || "";
+          const displayReg = mappedRegNo || reg;
 
           let sName = "";
           if (typeof val === "object" && val !== null) {
@@ -439,9 +490,10 @@ export default function FeeDashboard() {
 
           studentMap.set(regKey, {
             id: reg,
-            regNo: reg,
-            examNumber: reg,
-            rollNo: reg,
+            admissionNo: reg,
+            regNo: displayReg,
+            examNumber: displayReg,
+            rollNo: displayReg,
             displayName: sName || existing?.displayName || reg,
             studentName: sName || existing?.studentName || reg,
             name: sName || existing?.name || reg,
@@ -507,9 +559,9 @@ export default function FeeDashboard() {
       // 3. Attach login / auth info (email, uid, quota, category) from users collection without duplicating student list
       rawUserDocs.forEach(u => {
         const reg = (u.regNo || u.examNumber || u.rollNo || "").trim();
-        if (reg) {
-          const regKey = reg.toUpperCase();
-          const existing = studentMap.get(regKey);
+        const adm = (u.admissionNo || "").trim();
+        if (reg || adm) {
+          const existing = (reg && studentMap.get(reg.toUpperCase())) || (adm && studentMap.get(adm.toUpperCase()));
           if (existing) {
             existing.uid = u.id || u.uid || existing.uid;
             existing.email = u.email || existing.email;
@@ -643,6 +695,8 @@ export default function FeeDashboard() {
 
     // Semester Configs from Academic Calendar (semester_config)
     const unsub5 = onSnapshot(collection(db, "semester_config"), snap => setSemesterConfigs(snap.docs.map(d => ({ id: d.id, ...d.data() }))), () => {});
+    // Fee Audit Academic Year Ranges (fee_semester_config) for Fee Reports & Collection Auditing
+    const unsubFeeAuditRanges = onSnapshot(collection(db, "fee_semester_config"), snap => setFeeAuditRanges(snap.docs.map(d => ({ id: d.id, ...d.data() }))), () => {});
 
     // Exam Cell fee collections real-time listeners
     const unsubCOE1 = onSnapshot(collection(db, "ese_fee_registrations"), snap => {
@@ -682,7 +736,7 @@ export default function FeeDashboard() {
 
     setTimeout(() => setLoading(false), 500);
     return () => {
-      unsub1(); unsub2(); unsub3(); unsub5();
+      unsub1(); unsub2(); unsub3(); unsub5(); unsubFeeAuditRanges();
       unsubStudents(); unsubAdmissions(); unsubUsers();
       unsubConfigs(); unsubOpeningDues();
       unsubCOE1(); unsubCOE1b(); unsubCOE2(); unsubCOE3(); unsubCOE4(); unsubCOE5(); unsubCOE6();
@@ -694,37 +748,23 @@ export default function FeeDashboard() {
   const now = new Date();
   const formatAmt = (val) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(val);
 
-  // Extract all relevant academic years where students/faculty fall into & pay fees based on AcademicCalendar (semester_config) & payments
+  // Extract all relevant academic years for Fee Reports & Auditing (strictly from Fee Audit Ranges)
   const academicYearOptions = useMemo(() => {
     const yearsSet = new Set();
 
-    // 1. Academic years configured in AcademicCalendar (semester_config)
-    semesterConfigs.forEach(cfg => {
+    feeAuditRanges.forEach(cfg => {
       if (cfg.academicYear && typeof cfg.academicYear === "string" && cfg.academicYear.trim()) {
         yearsSet.add(cfg.academicYear.trim());
       }
     });
 
-    // 2. Academic years where students / faculty made fee payments
-    payments.forEach(p => {
-      const ay = getPaymentAcademicYear(p, semesterConfigs);
-      if (ay) yearsSet.add(ay);
-    });
-
-    // 3. Academic years recorded in fee receipts
-    receipts.forEach(r => {
-      const ay = r.academicYear || getPaymentAcademicYear(r, semesterConfigs);
-      if (ay) yearsSet.add(ay);
-    });
-
-    // Sort chronologically descending (e.g. 2026-2027, 2025-2026, 2024-2025...)
     const sorted = Array.from(yearsSet).sort((a, b) => {
       const yA = parseInt(a.split("-")[0]) || 0;
       const yB = parseInt(b.split("-")[0]) || 0;
       return yB - yA;
     });
 
-    // Fallback: If empty, ensure current academic year is present
+    // Fallback: If no Fee Audit Ranges configured yet, ensure current academic year is present
     if (sorted.length === 0) {
       const curYear = now.getFullYear();
       const curMonth = now.getMonth();
@@ -733,7 +773,7 @@ export default function FeeDashboard() {
     }
 
     return sorted;
-  }, [semesterConfigs, payments, receipts]);
+  }, [feeAuditRanges]);
 
   // Set default active academic year (the one active today or latest)
   useEffect(() => {
@@ -1305,21 +1345,21 @@ export default function FeeDashboard() {
     return list;
   }, [receipts, enquiries, semesterConfigs]);
 
-  // Filter payments by selected Academic Year
+  // Filter payments by selected Academic Year (mapped strictly by Date of Payment against Fee Audit Ranges)
   const activePayments = useMemo(() => {
     if (!selectedAcademicYear || selectedAcademicYear === "ALL") {
       return successPayments;
     }
-    return successPayments.filter(p => getPaymentAcademicYear(p, semesterConfigs) === selectedAcademicYear);
-  }, [successPayments, selectedAcademicYear, semesterConfigs]);
+    return successPayments.filter(p => getPaymentAuditAcademicYear(p, feeAuditRanges) === selectedAcademicYear);
+  }, [successPayments, selectedAcademicYear, feeAuditRanges]);
 
-  // Filter receipts by selected Academic Year
+  // Filter receipts by selected Academic Year (mapped strictly by Date of Payment against Fee Audit Ranges)
   const activeReceipts = useMemo(() => {
     if (!selectedAcademicYear || selectedAcademicYear === "ALL") {
       return allReceipts;
     }
-    return allReceipts.filter(r => (r.academicYear || getPaymentAcademicYear(r, semesterConfigs)) === selectedAcademicYear);
-  }, [allReceipts, selectedAcademicYear, semesterConfigs]);
+    return allReceipts.filter(r => getPaymentAuditAcademicYear(r, feeAuditRanges) === selectedAcademicYear);
+  }, [allReceipts, selectedAcademicYear, feeAuditRanges]);
 
   // Filter concessions by selected Academic Year
   const activeConcessions = useMemo(() => {
@@ -1423,7 +1463,7 @@ export default function FeeDashboard() {
 
     const studentLookup = buildStudentCanonicalLookup(students);
     const studentPaidMap = aggregatePaymentsByStudent(successPayments, studentLookup);
-    const studentConcessionsMap = aggregateConcessionsByStudent(concessions, studentLookup);
+    const studentConcessionsMap = aggregateConcessionsByStudent(concessions, studentLookup, selectedAcademicYear === "ALL" ? "" : selectedAcademicYear);
     const targetYearStart = parseYearStart(selectedAcademicYear);
     const studentOpeningDuesMap = aggregateOpeningDuesByStudent(openingDues, studentLookup, targetYearStart);
 

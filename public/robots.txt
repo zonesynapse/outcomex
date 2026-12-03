@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://zonesynapse-ckcet-obe.pages.dev/sitemap.xml

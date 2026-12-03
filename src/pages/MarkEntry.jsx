@@ -10,7 +10,8 @@ import {
   Keyboard,
   Upload,
   Download,
-  Lock
+  Lock,
+  RefreshCw
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import Papa from "papaparse";
@@ -236,6 +237,8 @@ export default function MarkEntry() {
   const [markType, setMarkType] = useState("");
   const [isUniversityExam, setIsUniversityExam] = useState(false);
   const [isIndirectAssessment, setIsIndirectAssessment] = useState(false);
+  const [coSurveySyncCount, setCoSurveySyncCount] = useState(0);
+  const [syncingCoSurvey, setSyncingCoSurvey] = useState(false);
   const [userRole, setUserRole] = useState(null);
   const [userProgramme, setUserProgramme] = useState("");
   const [userDepartment, setUserDepartment] = useState("");
@@ -2014,7 +2017,14 @@ export default function MarkEntry() {
     try {
       let docs = [];
       const batchYear = yearStartOf(batch);
+      const progK = formatProgrammeKey(programme);
+      const deptK = sanitizeKey(department);
+      const deptStrict = String(department || '').trim().replace(/[^a-zA-Z0-9]/g, '_');
+      const subK = sanitizeKey(parseSubjectCodeKey(subject));
       const prefixes = [...new Set([
+        (batch && progK && deptK && subK) ? `${sanitizeKey(batch)}_${progK}_${deptK}_${subK}` : '',
+        (batch && progK && deptStrict && subK) ? `${sanitizeKey(batch)}_${progK}_${deptStrict}_${subK}` : '',
+        (batch && progK && deptK) ? `${sanitizeKey(batch)}_${progK}_${deptK}` : '',
         sanitizeKey(batch),
         batchYear ? `23_batch_${batchYear}` : '',
         batchYear ? `${batchYear}` : '',
@@ -2342,21 +2352,100 @@ export default function MarkEntry() {
 
           let studentList = [];
           if (studentData) {
+            // Also fetch student_section_index for university register numbers
+            let secIndexData = {};
+            try {
+              if (studentDocId) {
+                const secIndexSnap = await getDoc(doc(db, 'student_section_index', studentDocId));
+                if (secIndexSnap.exists()) {
+                  secIndexData = { ...(secIndexSnap.data() || {}) };
+                }
+                if (section) {
+                  const baseDocId = studentDocId.replace(/_(Sec-[A-Za-z0-9]+|Section-[A-Za-z0-9]+|[A-Za-z0-9]+)$/i, '');
+                  if (baseDocId && baseDocId !== studentDocId) {
+                    const baseIndexSnap = await getDoc(doc(db, 'student_section_index', baseDocId));
+                    if (baseIndexSnap.exists()) {
+                      secIndexData = { ...(baseIndexSnap.data() || {}), ...secIndexData };
+                    }
+                  }
+                }
+              }
+            } catch (err) {
+              console.warn("student_section_index load error in MarkEntry:", err);
+            }
+
+            const regNos = studentData._regNos || {};
+
             studentList = Object.entries(studentData)
               .filter(([key]) => !key.startsWith('_'))
-              .map(([reg, value]) => ({ reg, name: (value !== null && typeof value === 'object') ? (value.name || '') : String(value || '') }));
+              .map(([reg, value]) => {
+                const name = (value !== null && typeof value === 'object') ? (value.name || '') : String(value || '');
+                const resolvedRegNo = regNos[reg] || secIndexData[reg]?.regNo || (typeof value === 'object' && value !== null ? (value.regNo || value.registerNo || value.reg_no) : '') || '';
+                return {
+                  reg,
+                  regNo: resolvedRegNo,
+                  name
+                };
+              });
 
-            studentList.sort((a, b) => String(a.reg).localeCompare(String(b.reg), undefined, { numeric: true, sensitivity: 'base' }));
+            // 1st Priority: Register Number (if available); Fallback: Admission Number
+            studentList.sort((a, b) => {
+              const idA = a.regNo || a.reg;
+              const idB = b.regNo || b.reg;
+              return String(idA).localeCompare(String(idB), undefined, { numeric: true, sensitivity: 'base' });
+            });
 
             // Filter by joining academic year — lateral entry students only show from their joining AY
             const joiningAY = studentData._joiningAY || {};
             if (academicYear && Object.keys(joiningAY).length > 0) {
               studentList = studentList.filter(s => {
-                const jAY = joiningAY[s.reg];
+                let jAY = joiningAY[s.reg];
                 if (!jAY) return true;
+                // If jAY is in 4-year batch format (e.g. "2026-2030"), normalize to 1-year academic year ("2026-2027")
+                if (jAY.includes("-") && Math.abs(parseInt(jAY.split("-")[1], 10) - parseInt(jAY.split("-")[0], 10)) > 1) {
+                  const startMatch = jAY.match(/\b(19\d{2}|20\d{2})\b/);
+                  if (startMatch) {
+                    const startYr = parseInt(startMatch[1], 10);
+                    jAY = `${startYr}-${startYr + 1}`;
+                  }
+                }
                 return jAY <= academicYear;
               });
             }
+
+            // Filter by joining semester — lateral entry students or late admissions
+            const joiningSem = studentData._joiningSem || {};
+            const selSemNum = semester ? (parseInt(String(semester).replace(/\D/g, ''), 10) || null) : null;
+            if (selSemNum != null) {
+              studentList = studentList.filter(s => {
+                const jSem = joiningSem[s.reg] ?? (studentData._student_data && studentData._student_data[s.reg]?.joiningSem) ?? (studentData._student_data && studentData._student_data[s.reg]?.admissionType === 'Lateral Entry' ? 3 : 1);
+                if (jSem != null && Number(jSem) > Number(selSemNum)) {
+                  return false;
+                }
+                return true;
+              });
+            }
+
+            // Filter out deactivated / inactive students
+            const semKey = (academicYear && selSemNum != null) ? `${academicYear}_${selSemNum}` : null;
+            const statusBySem = (studentData._statusBySem && semKey) ? studentData._statusBySem[semKey] : null;
+            const studentStatus = studentData._status || {};
+            const statusByAY = (studentData._statusByAY && academicYear) ? studentData._statusByAY[academicYear] : null;
+            const inactiveFromSem = studentData._inactiveFromSem || {};
+            studentList = studentList.filter(s => {
+              // Exclude if debarred / inactive from this semester onwards (e.g. from Sem 6 onwards: 6, 7, 8 excluded; 1 to 5 included)
+              const inactSem = inactiveFromSem[s.reg];
+              if (selSemNum != null && inactSem != null && Number(selSemNum) >= Number(inactSem)) return false;
+
+              if (statusBySem && statusBySem[s.reg] !== undefined) {
+                if (statusBySem[s.reg] === 'inactive' || statusBySem[s.reg] === false) return false;
+              } else if (statusByAY && statusByAY[s.reg] !== undefined) {
+                if (statusByAY[s.reg] === 'inactive' || statusByAY[s.reg] === false) return false;
+              } else if (studentStatus[s.reg] === 'inactive' || studentStatus[s.reg] === false) {
+                return false;
+              }
+              return true;
+            });
           }
 
           // Check course enrolments
@@ -2497,6 +2586,11 @@ export default function MarkEntry() {
           }
 
           // If direct keys didn't hit, check QP id variations & co_attainment with a strict 1.2s timeout
+          const ciaIdTokens = (ciaConfigs || [])
+            .filter(cfg => cfg && (isExamNameMatch(cfg.examName, exam) || isExamNameMatch(cfg.id, exam)))
+            .map(cfg => cfg.id)
+            .filter(id => id && isFirestoreKey(id));
+
           const qpIdTokens = (allQPs || [])
             .filter(qp => {
               const c = parseSubjectCodeKey(qp.subject || qp.course || qp.subject_code || qp.courseCode);
@@ -2510,14 +2604,14 @@ export default function MarkEntry() {
               const qpExam = cleanQpName || qp.qpaper_name || '';
               return isExamNameMatch(qpExam, exam) || isExamNameMatch(rawQpName, exam) || qp.id === exam;
             })
-            .flatMap(qp => [qp.id, qp._id, qp._compositeKey, qp.compositeKey])
+            .flatMap(qp => [qp.id, qp._id, qp.qpaper_name, qp.qpaperName, qp._compositeKey, qp.compositeKey])
             .filter(id => id && isFirestoreKey(id));
 
           // Fast candidate list
           const candidateMarksKeys = new Set();
           const subVariants = [sanitizeKey(subject), sanitizeKey(targetSubCode)].filter(Boolean);
           const deptVariants = [deptKey, deptKeyStrict].filter(Boolean);
-          const examVariants = [sanitizeKey(exam), sanitizeKey(stripSetSuffix(exam)), ...qpIdTokens].filter(Boolean);
+          const examVariants = [...new Set([sanitizeKey(exam), sanitizeKey(stripSetSuffix(exam)), ...ciaIdTokens, ...qpIdTokens].filter(Boolean))];
           const markTypeVariants = [sanitizeKey(effectiveMarkType), ''];
           const secVariants = section ? [`_${sanitizeKey(section)}`, ''] : [''];
 
@@ -2576,7 +2670,7 @@ export default function MarkEntry() {
             qpName: qpMeta?.qpaper_name,
             qpIds: qpIdTokens
           });
-          const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(null), 1000));
+          const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(null), 4000));
           const found = await Promise.race([metaScanPromise, timeoutPromise]);
           if (found && found.data) {
             savedMarks = found.data;
@@ -2622,47 +2716,138 @@ export default function MarkEntry() {
           return absentRegsSet;
         };
 
-        // EXECUTE ALL 3 TASKS IN PARALLEL (~30-50ms Total)
-        const [rosterResult, marksResult, absentRegsSet] = await Promise.all([
+        // --- Task 4: CO Survey Auto-Fetch for Indirect Assessment Exams ---
+        const selectedExamObj = availableExams.find(e => e.value === exam);
+        const isIndirectExamActive = !!(selectedExamObj?.isIndirectAssessment || isIndirectAssessment);
+
+        const fetchCoSurveyMarksTask = async () => {
+          if (!isIndirectExamActive || !subject) return { byReg: {}, coCodes: [] };
+          try {
+            const normStr = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            const targetSubNorm = normStr(targetSubCode || subject);
+            const targetDeptNorm = normStr(department);
+            const targetSemNum = String(deriveSemesterNumber(semester) || '').trim();
+
+            const surveysSnap = await getDocs(
+              query(collection(db, 'surveys'), where('surveyType', '==', 'co'))
+            );
+            const matchingSurveys = [];
+            surveysSnap.forEach((d) => {
+              const s = d.data() || {};
+              const sSubNorm = normStr(s.subjectCode);
+              if (!sSubNorm || (sSubNorm !== targetSubNorm && !sSubNorm.includes(targetSubNorm))) return;
+              if (s.batch && !isBatchMatch(s.batch, batch)) return;
+              if (s.department && targetDeptNorm && !normStr(s.department).includes(targetDeptNorm) && !targetDeptNorm.includes(normStr(s.department))) return;
+              const sSem = String(deriveSemesterNumber(s.semester) || '').trim();
+              if (sSem && targetSemNum && sSem !== targetSemNum) return;
+              if (s.linkedExamName && exam && !isExamNameMatch(s.linkedExamName, exam)) return;
+              matchingSurveys.push({ id: d.id, ...s });
+            });
+
+            if (matchingSurveys.length === 0) return { byReg: {}, coCodes: [] };
+
+            const byReg = {};
+            const discoveredCos = new Set();
+
+            await Promise.all(matchingSurveys.map(async (surv) => {
+              const qIdToCo = {};
+              (surv.questions || []).forEach((q, idx) => {
+                const coCode = String(q.coCode || `CO${idx + 1}`).toUpperCase();
+                qIdToCo[q.id] = coCode;
+                discoveredCos.add(coCode);
+              });
+
+              const respSnap = await getDocs(
+                query(collection(db, 'survey_responses'), where('surveyId', '==', surv.id))
+              );
+              respSnap.forEach((rd) => {
+                const rData = rd.data() || {};
+                const rReg = String(rData.regNo || '').trim();
+                const rNorm = normStr(rReg);
+                if (!rNorm) return;
+
+                const coVals = {};
+                Object.entries(rData.answers || {}).forEach(([qId, val]) => {
+                  const coCode = qIdToCo[qId];
+                  if (coCode && val !== undefined && val !== null && val !== '') {
+                    coVals[coCode] = Number(val);
+                  }
+                });
+                if (Object.keys(coVals).length > 0) {
+                  byReg[rNorm] = { ...(byReg[rNorm] || {}), ...coVals };
+                }
+              });
+            }));
+
+            const sortedCos = Array.from(discoveredCos).sort(
+              (a, b) => (parseInt(a.replace(/\D/g, ''), 10) || 0) - (parseInt(b.replace(/\D/g, ''), 10) || 0)
+            );
+            return { byReg, coCodes: sortedCos };
+          } catch (err) {
+            console.warn('[MarkEntry] CO Survey fetch error:', err);
+            return { byReg: {}, coCodes: [] };
+          }
+        };
+
+        // EXECUTE ALL TASKS IN PARALLEL (~30-50ms Total)
+        const [rosterResult, marksResult, absentRegsSet, coSurveyResult] = await Promise.all([
           fetchRosterTask(),
           fetchMarksTask(),
-          fetchAttendanceTask()
+          fetchAttendanceTask(),
+          fetchCoSurveyMarksTask()
         ]);
 
         if (isCancelled) return;
 
         const { studentList, enrolled } = rosterResult;
         const { savedMarks, activeMarksId } = marksResult;
+        const { byReg: surveyByReg, coCodes: surveyCoCodes } = coSurveyResult;
 
         setStudents(studentList);
         setEnrolledRegs(enrolled || {});
         setResolvedMarksDocId(activeMarksId);
 
-        // Derive active COs if present in saved marks
+        // Derive active COs if present in saved marks or CO survey
+        const mergedCoSet = new Set();
         if (savedMarks?.students) {
-          const allSavedKeys = new Set();
           Object.values(savedMarks.students).forEach(st => {
             if (st && typeof st === 'object') {
               Object.keys(st).forEach(k => {
-                if (/^co\d+$/i.test(k)) allSavedKeys.add(k.toUpperCase());
+                if (/^co\d+$/i.test(k)) mergedCoSet.add(k.toUpperCase());
               });
             }
           });
-          if (allSavedKeys.size > 0) {
-            const sortedSavedCos = Array.from(allSavedKeys).sort((a, b) => (parseInt(a.replace(/\D/g, '')) || 0) - (parseInt(b.replace(/\D/g, '')) || 0));
-            setSubjectCOs(prev => prev.length > 0 ? prev : sortedSavedCos);
-          }
+        }
+        (surveyCoCodes || []).forEach(c => mergedCoSet.add(c));
+        if (mergedCoSet.size > 0) {
+          const sortedMergedCos = Array.from(mergedCoSet).sort((a, b) => (parseInt(a.replace(/\D/g, '')) || 0) - (parseInt(b.replace(/\D/g, '')) || 0));
+          setSubjectCOs(prev => prev.length > 0 ? prev : sortedMergedCos);
         }
 
+        const effectiveCoList = activeCOs.length > 0
+          ? activeCOs
+          : (surveyCoCodes && surveyCoCodes.length > 0 ? surveyCoCodes : []);
+
         // Build initialMarks instantly for the student roster (70 students)
+        let syncedStudentsCount = 0;
+        const normRegFn = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
         const initialMarks = {};
         studentList.forEach(s => {
           const saved = savedMarks?.students?.[s.reg] || {};
-          const coSumLoaded = activeCOs.reduce((sum, k) => sum + Number(saved[k] || 0), 0);
 
           const rawReg = s.reg || "";
           const altRegNo = s.regNo || "";
           const cleanDigits = rawReg.replace(/[^0-9]/g, "");
+
+          const surveyVals =
+            surveyByReg[normRegFn(rawReg)] ||
+            surveyByReg[normRegFn(altRegNo)] ||
+            (cleanDigits ? surveyByReg[normRegFn(cleanDigits)] : null) ||
+            null;
+
+          if (surveyVals && Object.keys(surveyVals).length > 0) {
+            syncedStudentsCount++;
+          }
 
           const isAttendanceAbsent =
             absentRegsSet.has(rawReg) ||
@@ -2675,14 +2860,33 @@ export default function MarkEntry() {
           const isAbsentFinal = isAttendanceAbsent || !!saved.absent;
 
           const coFields = {};
-          activeCOs.forEach(co => {
-            coFields[co] = saved[co] ?? "";
+          effectiveCoList.forEach(co => {
+            const savedVal = saved[co];
+            if (savedVal !== undefined && savedVal !== null && savedVal !== "") {
+              coFields[co] = savedVal;
+            } else if (surveyVals && surveyVals[co] !== undefined) {
+              coFields[co] = surveyVals[co];
+            } else {
+              coFields[co] = "";
+            }
           });
           Object.keys(saved).forEach(k => {
             if (/^co\d+$/i.test(k) && !(k in coFields)) {
               coFields[k] = saved[k];
             }
           });
+          if (surveyVals) {
+            Object.entries(surveyVals).forEach(([k, v]) => {
+              if (/^co\d+$/i.test(k) && (coFields[k] === undefined || coFields[k] === "")) {
+                coFields[k] = v;
+              }
+            });
+          }
+
+          const coSumLoaded = Object.entries(coFields).reduce(
+            (sum, [k, v]) => (/^co\d+$/i.test(k) ? sum + Number(v || 0) : sum),
+            0
+          );
 
           initialMarks[s.reg] = {
             partA: saved.partA || {},
@@ -2700,6 +2904,7 @@ export default function MarkEntry() {
         });
 
         if (!isCancelled) {
+          setCoSurveySyncCount(syncedStudentsCount);
           setMarksData(initialMarks);
         }
       } catch (error) {
@@ -2717,6 +2922,97 @@ export default function MarkEntry() {
       isCancelled = true;
     };
   }, [programme, department, batch, academicYear, semester, subject, exam, markType, section, isBatchMatch, findMarksDocByMeta]);
+
+  const handleSyncCoSurveyMarks = async () => {
+    if (!subject || !isIndirectAssessment || students.length === 0) return;
+    setSyncingCoSurvey(true);
+    try {
+      const normStr = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const targetSubNorm = normStr(parseSubjectCodeKey(subject) || subject);
+      const targetDeptNorm = normStr(department);
+      const targetSemNum = String(deriveSemesterNumber(semester) || '').trim();
+
+      const surveysSnap = await getDocs(
+        query(collection(db, 'surveys'), where('surveyType', '==', 'co'))
+      );
+      const matchingSurveys = [];
+      surveysSnap.forEach((d) => {
+        const s = d.data() || {};
+        const sSubNorm = normStr(s.subjectCode);
+        if (!sSubNorm || (sSubNorm !== targetSubNorm && !sSubNorm.includes(targetSubNorm))) return;
+        if (s.batch && !isBatchMatch(s.batch, batch)) return;
+        if (s.department && targetDeptNorm && !normStr(s.department).includes(targetDeptNorm) && !targetDeptNorm.includes(normStr(s.department))) return;
+        const sSem = String(deriveSemesterNumber(s.semester) || '').trim();
+        if (sSem && targetSemNum && sSem !== targetSemNum) return;
+        if (s.linkedExamName && exam && !isExamNameMatch(s.linkedExamName, exam)) return;
+        matchingSurveys.push({ id: d.id, ...s });
+      });
+
+      if (matchingSurveys.length === 0) {
+        showToastMsg("No matching CO Survey found for this subject & exam.", "error");
+        return;
+      }
+
+      const byReg = {};
+      await Promise.all(matchingSurveys.map(async (surv) => {
+        const qIdToCo = {};
+        (surv.questions || []).forEach((q, idx) => {
+          qIdToCo[q.id] = String(q.coCode || `CO${idx + 1}`).toUpperCase();
+        });
+        const respSnap = await getDocs(
+          query(collection(db, 'survey_responses'), where('surveyId', '==', surv.id))
+        );
+        respSnap.forEach((rd) => {
+          const rData = rd.data() || {};
+          const rNorm = normStr(rData.regNo);
+          if (!rNorm) return;
+          const coVals = {};
+          Object.entries(rData.answers || {}).forEach(([qId, val]) => {
+            const coCode = qIdToCo[qId];
+            if (coCode && val !== undefined && val !== null && val !== '') {
+              coVals[coCode] = Number(val);
+            }
+          });
+          if (Object.keys(coVals).length > 0) {
+            byReg[rNorm] = { ...(byReg[rNorm] || {}), ...coVals };
+          }
+        });
+      }));
+
+      let updatedCount = 0;
+      setMarksData((prev) => {
+        const next = { ...prev };
+        students.forEach((s) => {
+          const rawReg = s.reg || "";
+          const altRegNo = s.regNo || "";
+          const cleanDigits = rawReg.replace(/[^0-9]/g, "");
+          const surveyVals =
+            byReg[normStr(rawReg)] ||
+            byReg[normStr(altRegNo)] ||
+            (cleanDigits ? byReg[normStr(cleanDigits)] : null);
+          if (!surveyVals) return;
+
+          updatedCount++;
+          const cur = next[s.reg] || {};
+          const merged = { ...cur, ...surveyVals };
+          const coSum = Object.entries(merged).reduce(
+            (sum, [k, v]) => (/^co\d+$/i.test(k) ? sum + Number(v || 0) : sum),
+            0
+          );
+          merged.total = cur.absent ? "AB" : coSum;
+          next[s.reg] = merged;
+        });
+        return next;
+      });
+      setCoSurveySyncCount(updatedCount);
+      showToastMsg(`Synced CO Survey marks for ${updatedCount} student(s)! Click Save to persist.`, "success");
+    } catch (err) {
+      console.error("Manual CO Survey sync error:", err);
+      showToastMsg("Failed to sync CO Survey marks.", "error");
+    } finally {
+      setSyncingCoSurvey(false);
+    }
+  };
 
   const isAssignmentLike = markType === 'Assignment' || markType === 'Project' || markType === 'Practical';
   const showAbsentColumn = markType !== 'Assignment';
@@ -3873,8 +4169,21 @@ export default function MarkEntry() {
             </div>
             <div className="flex gap-2">
               {isIndirectAssessment && (
-                <div className="flex items-center gap-3">
-                  <div className="hidden lg:flex flex-col text-[10px] text-white/80 leading-tight text-right mr-2 border-r border-white/20 pr-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {coSurveySyncCount > 0 && (
+                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/40 px-2.5 py-1 text-[11px] font-bold text-emerald-200">
+                      <CheckCircle2 size={13} /> {coSurveySyncCount} Synced from CO Survey
+                    </span>
+                  )}
+                  <button
+                    onClick={handleSyncCoSurveyMarks}
+                    disabled={loading || marksLoading || saving || syncingCoSurvey}
+                    className="bg-violet-600 hover:bg-violet-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shadow-lg shadow-violet-900/20"
+                  >
+                    <RefreshCw size={14} className={syncingCoSurvey ? "animate-spin" : ""} />
+                    {syncingCoSurvey ? "Syncing..." : "Sync CO Survey"}
+                  </button>
+                  <div className="hidden lg:flex flex-col text-[10px] text-white/80 leading-tight text-right mr-1 border-r border-white/20 pr-3">
                     <span className="font-bold opacity-60 text-[8px] uppercase tracking-widest">CSV Format:</span>
                     <span className="italic font-medium">Reg No, Name, CO1, CO2, CO3...</span>
                   </div>
@@ -4028,8 +4337,16 @@ export default function MarkEntry() {
                     return (
                       <tr key={s.reg} className={`border-b border-slate-100 hover:bg-slate-50/50 transition-colors ${isAbsent ? 'bg-slate-50/50' : ''}`}>
                         <td className={`px-6 py-3 text-sm font-mono text-slate-600 tabular-nums border-r border-slate-50 ${isAbsent ? 'opacity-40 grayscale' : ''}`}>
-                          {s.reg}
-                          {s.regNo && <span className="ml-2 text-[10px] text-emerald-600 font-bold">({s.regNo})</span>}
+                          <div className="flex flex-col">
+                            <span className="font-bold text-slate-800">
+                              {s.regNo || s.reg}
+                            </span>
+                            {s.regNo && s.regNo !== s.reg && (
+                              <span className="text-[10px] text-slate-400 font-mono">
+                                Adm: {s.reg}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className={`px-6 py-3 text-sm font-medium text-slate-800 border-r border-slate-50 ${isAbsent ? 'opacity-40 grayscale' : ''}`}>{s.name}</td>
                         {showAbsentColumn && (

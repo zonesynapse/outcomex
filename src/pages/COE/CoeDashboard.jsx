@@ -8,18 +8,34 @@ import {
 import * as OTPAuth from "otpauth";
 import QRCode from "qrcode";
 import {
-  Users, UserPlus, FileText, CheckCircle2, XCircle, Link as LinkIcon,
+  Users, UserPlus, FileText, CheckCircle2, XCircle, X, Link as LinkIcon,
   Upload, Copy, Eye, Lock, FileCheck, Layers, BookOpen, AlertCircle,
-  Trash2, RefreshCw, Search, ExternalLink, Sparkles, ArrowLeft, Landmark, Plus, Edit3, Mail, Calendar,
+  Trash2, RefreshCw, Search, ExternalLink, Sparkles, ArrowLeft, ArrowRight, Landmark, Plus, Edit3, Mail, Calendar,
   Shield, QrCode, Key, ShieldCheck, AlertTriangle, ChevronRight, Split,
   Package, Table as TableIcon, LineChart, BookMarked, Grid, FileCode2,
-  FileCheck2, Share2, UserCheck, Download, Clock, Save
+  FileCheck2, Share2, UserCheck, Download, Clock, Save, Printer, FileDown, CheckSquare, DollarSign,
+  Globe, Building2
 } from "lucide-react";
 import Layout from "../../components/Layout";
 import { uploadFile } from "../../utils/fileUpload";
 import { getEmbeddableDocumentUrl } from "../../utils/documentEmbedUtils";
 import AppointmentOrderCopyModal from "../../components/AppointmentOrderCopyModal";
 import ScrutinyReportModal from "../../components/ScrutinyReportModal";
+import { ScrutinyAcceptanceModal } from "../../components/ScrutinyAppointmentAndAcceptanceModal";
+import ScrutinyRemunerationClaimModal from "../../components/ScrutinyRemunerationClaimModal";
+import ScrutinyMasterReportModal from "../../components/ScrutinyMasterReportModal";
+import SetterClaimReportModal from "../../components/SetterClaimReportModal";
+import SetterClaimBillModal from "../../components/SetterClaimBillModal";
+import { hasSetterClaimSubmitted } from "../../utils/setterClaimReportPdf";
+import {
+  generateDocx,
+  mapPaperToDocxData,
+  formatSemesterDisplay,
+  resolveOfferingDepartment,
+  resolveCommonToText,
+  healCorruptedBase64Html
+} from "../../utils/qpConverter";
+import { typesetMath } from "../../utils/mathJaxUtils";
 import {
   formatPermittedMaterialsNotice,
   getPermittedMaterialsList,
@@ -34,6 +50,7 @@ import { formatProgrammeKey, matchRegulation, sanitizeKey, formatDepartmentDispl
 
 const ROMAN_LABELS = ["i)", "ii)", "iii)", "iv)", "v)", "vi)", "vii)", "viii)"];
 const getRomanLabel = (idx) => ROMAN_LABELS[idx] || `${idx + 1})`;
+const ROMAN_NUMERALS = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
 
 export default function CoeDashboard() {
   const navigate = useNavigate();
@@ -1427,6 +1444,7 @@ export default function CoeDashboard() {
   const [loadingAssignments, setLoadingAssignments] = useState(true);
   const [selectedReviewAssignment, setSelectedReviewAssignment] = useState(null);
   const [submittedTabFilter, setSubmittedTabFilter] = useState("all"); // "all" | "submitted"
+  const [isMovingToTestLock, setIsMovingToTestLock] = useState(false);
 
   useEffect(() => {
     const unsub = onSnapshot(collection(db, "coe_setter_assignments"), (snap) => {
@@ -1685,17 +1703,34 @@ export default function CoeDashboard() {
   const [scrutinyDept, setScrutinyDept] = useState("");
   const [scrutinyDesignation, setScrutinyDesignation] = useState("Associate Professor");
   const [scrutinyAffiliation, setScrutinyAffiliation] = useState("");
+  const [scrutinyMode, setScrutinyMode] = useState("Physical"); // "Physical" | "Online"
   const [scrutinyPassword, setScrutinyPassword] = useState("");
+  const [scrutinyDate, setScrutinyDate] = useState(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  });
   const [allocatedQpIds, setAllocatedQpIds] = useState([]);
   const [allocatedQpSets, setAllocatedQpSets] = useState({}); // { [assId]: "both" | "setA" | "setB" }
   const [savingScrutinyMember, setSavingScrutinyMember] = useState(false);
   const [scrutinySearchTerm, setScrutinySearchTerm] = useState("");
   const [qpAllocationSearch, setQpAllocationSearch] = useState("");
+  const [qpAllocationFilter, setQpAllocationFilter] = useState("all"); // "all" | "available" | "allocated"
 
   // Report Modal view
   const [selectedScrutinyReport, setSelectedScrutinyReport] = useState(null);
   const [selectedScrutinyAssignment, setSelectedScrutinyAssignment] = useState(null);
   const [copiedMemberId, setCopiedMemberId] = useState(null);
+  const [selectedScrutinyDossierMember, setSelectedScrutinyDossierMember] = useState(null);
+  const [selectedClaimMember, setSelectedClaimMember] = useState(null);
+  const [selectedScrutinyEmailMember, setSelectedScrutinyEmailMember] = useState(null);
+  const [scrutinyEmailCopied, setScrutinyEmailCopied] = useState(false);
+  const [isScrutinyMasterReportModalOpen, setIsScrutinyMasterReportModalOpen] = useState(false);
+  const [isSetterClaimReportModalOpen, setIsSetterClaimReportModalOpen] = useState(false);
+  const [selectedSetterClaimAssignment, setSelectedSetterClaimAssignment] = useState(null);
 
   useEffect(() => {
     const unsubMembers = onSnapshot(collection(db, "coe_scrutiny_members"), (snap) => {
@@ -1723,10 +1758,25 @@ export default function CoeDashboard() {
       setScrutinyName(member.name || "");
       setScrutinyEmail(member.email || "");
       setScrutinyPhone(member.phone || "");
-      setScrutinyDept(member.department || "");
+      setScrutinyDept(member.memberDepartment || member.department || "");
       setScrutinyDesignation(member.designation || "Associate Professor");
       setScrutinyAffiliation(member.affiliation || "");
+      setScrutinyMode(member.mode || "Physical");
       setScrutinyPassword(member.password || "");
+      let rawDate = member.scrutinyDate;
+      if (rawDate && /^\d{4}-\d{2}-\d{2}$/.test(String(rawDate).trim())) {
+        setScrutinyDate(String(rawDate).trim());
+      } else if (rawDate && /^\d{2}-\d{2}-\d{4}$/.test(String(rawDate).trim())) {
+        const [d, m, y] = String(rawDate).trim().split("-");
+        setScrutinyDate(`${y}-${m}-${d}`);
+      } else {
+        const d = new Date();
+        d.setDate(d.getDate() + 1);
+        const yyyy = d.getFullYear();
+        const mm = String(d.getMonth() + 1).padStart(2, "0");
+        const dd = String(d.getDate()).padStart(2, "0");
+        setScrutinyDate(`${yyyy}-${mm}-${dd}`);
+      }
       setAllocatedQpIds(Array.isArray(member.allocatedQpIds) ? member.allocatedQpIds : []);
       setAllocatedQpSets(member.allocatedQpSets && typeof member.allocatedQpSets === "object" ? { ...member.allocatedQpSets } : {});
     } else {
@@ -1737,17 +1787,36 @@ export default function CoeDashboard() {
       setScrutinyDept("");
       setScrutinyDesignation("Associate Professor");
       setScrutinyAffiliation("");
+      setScrutinyMode("Physical");
       // Generate clean random 8-character password
       const randPass = "SC@" + Math.random().toString(36).substring(2, 7).toUpperCase();
       setScrutinyPassword(randPass);
+      const d = new Date();
+      d.setDate(d.getDate() + 1);
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      setScrutinyDate(`${yyyy}-${mm}-${dd}`);
       setAllocatedQpIds([]);
       setAllocatedQpSets({});
     }
     setQpAllocationSearch("");
+    setQpAllocationFilter("all");
     setShowAddScrutinyModal(true);
   };
 
-  const handleToggleQpAllocation = (assId, defaultSet = "both") => {
+  const handleToggleQpAllocation = (assId, defaultSet = "setA") => {
+    // Safety check: Cannot allocate if already allocated to another member
+    const alreadyAllocatedMember = scrutinyMembers.find(
+      (m) => (!editingScrutinyMember || m.id !== editingScrutinyMember.id) &&
+             Array.isArray(m.allocatedQpIds) &&
+             m.allocatedQpIds.includes(assId)
+    );
+    if (alreadyAllocatedMember) {
+      alert(`Cannot Allocate Paper:\n\nThis question paper is already allocated to "${alreadyAllocatedMember.name}".\n\nEach question paper can only be allocated to one scrutiny committee member.`);
+      return;
+    }
+
     setAllocatedQpIds((prev) => {
       if (prev.includes(assId)) {
         setAllocatedQpSets((sPrev) => {
@@ -1801,19 +1870,59 @@ export default function CoeDashboard() {
     setSavingScrutinyMember(true);
     try {
       const memberId = editingScrutinyMember?.id || "sc_" + Date.now();
+      const activeSignatureToEmbed = activeCoeSignature || currentUserProfile?.signatureUrl || "";
+
+      // Find first allocated assignment to store subject semester, regulation, department & programme
+      const firstAssId = allocatedQpIds[0];
+      const firstAss = assignments.find((a) => a.id === firstAssId);
+
       const payload = {
         name: scrutinyName.trim(),
         email: scrutinyEmail.trim().toLowerCase(),
         phone: scrutinyPhone.trim(),
-        department: scrutinyDept.trim(),
+        department: scrutinyDept.trim(), // Member's own department (e.g. Mechanical Engineering)
+        memberDepartment: scrutinyDept.trim(),
+        qpDepartment: firstAss?.deptDisplay || firstAss?.department || "",
+        scrutinyDate: scrutinyDate, // Date of Scrutiny entered in modal!
         designation: scrutinyDesignation.trim(),
         affiliation: scrutinyAffiliation.trim() || "Scrutiny Committee Member",
+        mode: scrutinyMode || "Physical",
         password: scrutinyPassword.trim(),
         allocatedQpIds: allocatedQpIds,
         allocatedQpSets: allocatedQpSets,
+        semester: firstAss?.semester || "",
+        regulation: firstAss?.regulation || "",
+        programme: firstAss?.programme || "",
+        subjectCode: firstAss?.subjectCode || "",
+        subjectTitle: firstAss?.subjectTitle || "",
         examSession: selectedExamSession || "Nov./Dec. 2026",
+        coeSignatureUrl: activeSignatureToEmbed,
+        senderSignatureUrl: activeSignatureToEmbed,
+        signatoryName: activeSignatoryName,
+        signatoryTitle: activeSignatoryTitle,
         updatedAt: serverTimestamp()
       };
+
+      // Strict Mode Transition Handling: If switching to Online, reduce TA amount and adjust claim total
+      if (scrutinyMode === "Online") {
+        payload.travelKm = 0;
+        payload.taAmount = 0;
+        if (editingScrutinyMember) {
+          const prevTa = Number(editingScrutinyMember.taAmount) || 0;
+          const prevTotal = Number(editingScrutinyMember.totalClaimAmount) || 0;
+          if (prevTotal > 0 || prevTa > 0) {
+            payload.totalClaimAmount = Math.max(0, prevTotal - prevTa);
+          }
+          if (editingScrutinyMember.claimBillData) {
+            payload.claimBillData = {
+              ...editingScrutinyMember.claimBillData,
+              travelKm: 0,
+              taAmount: 0,
+              totalAmount: Math.max(0, (Number(editingScrutinyMember.claimBillData.totalAmount) || prevTotal) - prevTa)
+            };
+          }
+        }
+      }
 
       if (!editingScrutinyMember) {
         payload.createdAt = serverTimestamp();
@@ -1821,10 +1930,25 @@ export default function CoeDashboard() {
 
       await setDoc(doc(db, "coe_scrutiny_members", memberId), payload, { merge: true });
 
+      // Clear scrutiny metadata from assignments that were un-allocated during edit
+      if (editingScrutinyMember?.allocatedQpIds) {
+        const removedAssIds = editingScrutinyMember.allocatedQpIds.filter((id) => !allocatedQpIds.includes(id));
+        for (const remId of removedAssIds) {
+          try {
+            await updateDoc(doc(db, "coe_setter_assignments", remId), {
+              scrutinyAllocatedTo: "",
+              scrutinyMemberId: "",
+              scrutinyMemberAffiliation: "",
+              scrutinyAllocatedSets: ""
+            });
+          } catch (e) { }
+        }
+      }
+
       // Update allocated assignments with scrutiny metadata
       for (const assId of allocatedQpIds) {
         try {
-          const chosenSet = allocatedQpSets[assId] || "both";
+          const chosenSet = allocatedQpSets[assId] || "setA";
           await updateDoc(doc(db, "coe_setter_assignments", assId), {
             scrutinyAllocatedTo: scrutinyName.trim(),
             scrutinyMemberId: memberId,
@@ -1849,9 +1973,66 @@ export default function CoeDashboard() {
     }
   };
 
+  const handleToggleScrutinyMode = async (member) => {
+    const currentMode = String(member.mode || "Physical").toLowerCase();
+    const newMode = currentMode === "online" ? "Physical" : "Online";
+
+    const prevTa = Number(member.taAmount) || 0;
+    const confirmMsg = newMode === "Online"
+      ? `Switch "${member.name}" to ONLINE Scrutiny Mode?\n\nInstitutional Rule:\nTravelling Allowance (TA) is strictly NOT valid for online mode.\n${
+          prevTa > 0
+            ? `Their previously submitted TA amount (₹${prevTa.toFixed(2)}) will be reduced to ₹0.00 and deducted from their claim.`
+            : "TA will be set to ₹0.00."
+        }`
+      : `Switch "${member.name}" to PHYSICAL (In-Person) Scrutiny Mode?\n\nTravelling Allowance (TA) will be allowed according to travel distance.`;
+
+    if (!window.confirm(confirmMsg)) return;
+
+    try {
+      const updateData = {
+        mode: newMode,
+        updatedAt: serverTimestamp()
+      };
+
+      if (newMode === "Online") {
+        const prevTotal = Number(member.totalClaimAmount) || 0;
+        updateData.travelKm = 0;
+        updateData.taAmount = 0;
+        if (prevTotal > 0 || prevTa > 0) {
+          updateData.totalClaimAmount = Math.max(0, prevTotal - prevTa);
+        }
+        if (member.claimBillData) {
+          updateData["claimBillData.travelKm"] = 0;
+          updateData["claimBillData.taAmount"] = 0;
+          if (member.claimBillData.totalAmount) {
+            updateData["claimBillData.totalAmount"] = Math.max(0, Number(member.claimBillData.totalAmount) - prevTa);
+          }
+        }
+      }
+
+      await updateDoc(doc(db, "coe_scrutiny_members", member.id), updateData);
+    } catch (err) {
+      console.error("Failed to toggle scrutiny member mode:", err);
+      alert("Failed to update scrutiny mode: " + err.message);
+    }
+  };
+
   const handleDeleteScrutinyMember = async (memberId) => {
     if (!window.confirm("Are you sure you want to remove this Scrutiny Committee Member?")) return;
     try {
+      const memberToDelete = scrutinyMembers.find((m) => m.id === memberId);
+      if (memberToDelete?.allocatedQpIds) {
+        for (const assId of memberToDelete.allocatedQpIds) {
+          try {
+            await updateDoc(doc(db, "coe_setter_assignments", assId), {
+              scrutinyAllocatedTo: "",
+              scrutinyMemberId: "",
+              scrutinyMemberAffiliation: "",
+              scrutinyAllocatedSets: ""
+            });
+          } catch (e) { }
+        }
+      }
       await deleteDoc(doc(db, "coe_scrutiny_members", memberId));
     } catch (err) {
       alert("Failed to remove member: " + err.message);
@@ -1865,11 +2046,9 @@ export default function CoeDashboard() {
     setTimeout(() => setCopiedMemberId(null), 2500);
   };
 
-  const handleShareWhatsAppScrutinyLink = (member) => {
-    const link = `${window.location.origin}/coe-scrutiny-workbench?memberId=${member.id}`;
-    const text = `*OFFICE OF THE CONTROLLER OF EXAMINATIONS*\n*C.K. College of Engineering & Technology (Autonomous)*\n\nDear Prof. ${member.name},\n\nYou have been nominated as a member of the *Question Paper Scrutiny Committee* for the Autonomous End Semester Examinations (${selectedExamSession || 'Nov./Dec. 2026'}).\n\n*Your Scrutiny Portal Link:* ${link}\n*Official Email:* ${member.email}\n*Confidential Password:* ${member.password}\n\nPlease access the link, review the allocated question papers, and submit your Scrutiny Report along with the 11-point verification checklist.\n\n_Office of the COE, CKCET_`;
-    const url = `https://wa.me/${(member.phone || '').replace(/[^0-9]/g, '')}?text=${encodeURIComponent(text)}`;
-    window.open(url, "_blank");
+  const handleSendEmailScrutinyLink = (member) => {
+    setSelectedScrutinyEmailMember(member);
+    setScrutinyEmailCopied(false);
   };
 
   const getScrutinyReportForAssignment = (assignmentId, memberId) => {
@@ -1878,6 +2057,258 @@ export default function CoeDashboard() {
         (r) => r.assignmentId === assignmentId && (!memberId || r.memberId === memberId)
       ) || scrutinyReports.find((r) => r.assignmentId === assignmentId) || null
     );
+  };
+
+  // --------------------------------------------------------------------------
+  // TAB 7: QP DESK (TEST LOCKED QUESTION PAPERS, TEST PRINT, FINALIZATION)
+  // --------------------------------------------------------------------------
+  const [qpDeskSearch, setQpDeskSearch] = useState("");
+  const [qpDeskFilter, setQpDeskFilter] = useState("all"); // "all" | "pending" | "finalized"
+  const [selectedTestPrintAssignment, setSelectedTestPrintAssignment] = useState(null);
+  const [testPrintActiveSet, setTestPrintActiveSet] = useState("setA"); // "setA" | "setB"
+  const [isGeneratingDocx, setIsGeneratingDocx] = useState(false);
+  const [testPrintQpCode, setTestPrintQpCode] = useState("");
+  const [testPrintOfferingDept, setTestPrintOfferingDept] = useState("");
+
+  // Common Subject parameter prompt modal
+  const [commonSubjectPromptAss, setCommonSubjectPromptAss] = useState(null);
+  const [promptOfferingDept, setPromptOfferingDept] = useState("");
+  const [promptQpCode, setPromptQpCode] = useState("");
+
+  const isCommonSubject = (ass) => {
+    if (!ass) return false;
+    const dept = String(ass.department || "").toUpperCase();
+    return Boolean(
+      ass.isCommon ||
+      dept.includes("COMMON") ||
+      dept.startsWith("ALL") ||
+      (Array.isArray(ass.departments) && ass.departments.length > 1) ||
+      Boolean(ass.branchNote)
+    );
+  };
+
+  const handleInitiateTestPrint = (ass) => {
+    if (!ass) return;
+    if (isCommonSubject(ass)) {
+      setCommonSubjectPromptAss(ass);
+      setPromptOfferingDept(
+        ass.offeringDepartment ||
+        (ass.department && !ass.department.toUpperCase().includes("COMMON") ? ass.department : "")
+      );
+      setPromptQpCode(ass.qpCode || ass.subjectCode || "");
+    } else {
+      setTestPrintOfferingDept(ass.department || "");
+      setTestPrintQpCode(ass.qpCode || ass.subjectCode || "");
+      setSelectedTestPrintAssignment(ass);
+      setTestPrintActiveSet("setA");
+    }
+  };
+
+  const handleConfirmCommonSubjectPrompt = () => {
+    if (!commonSubjectPromptAss) return;
+    setTestPrintOfferingDept(promptOfferingDept.trim());
+    setTestPrintQpCode(promptQpCode.trim() || commonSubjectPromptAss.subjectCode || "");
+    setSelectedTestPrintAssignment(commonSubjectPromptAss);
+    setTestPrintActiveSet("setA");
+    setCommonSubjectPromptAss(null);
+  };
+
+  // Finalize confirmation modal
+  const [selectedFinalizeAssignment, setSelectedFinalizeAssignment] = useState(null);
+  const [finalizeConfirmText, setFinalizeConfirmText] = useState("");
+  const [isFinalizing, setIsFinalizing] = useState(false);
+
+  // Hydrate Set B for Test Print if stored separately
+  useEffect(() => {
+    if (!selectedTestPrintAssignment) return;
+    if (!selectedTestPrintAssignment.submittedPaperB && (selectedTestPrintAssignment.hasSeparateSetBDoc || selectedTestPrintAssignment.setBDocId)) {
+      const setBDocId = selectedTestPrintAssignment.setBDocId || `${selectedTestPrintAssignment.id}__setB`;
+      getDoc(doc(db, "coe_setter_assignments", setBDocId)).then((snap) => {
+        if (snap.exists()) {
+          const bData = snap.data();
+          if (bData.submittedPaperB) {
+            setSelectedTestPrintAssignment((prev) => prev ? {
+              ...prev,
+              submittedPaperB: bData.submittedPaperB
+            } : prev);
+          }
+        }
+      }).catch(console.warn);
+    }
+  }, [selectedTestPrintAssignment?.id, selectedTestPrintAssignment?.hasSeparateSetBDoc]);
+
+  // Typeset math equations whenever test print modal or active set changes
+  useEffect(() => {
+    if (selectedTestPrintAssignment) {
+      typesetMath();
+      const t1 = setTimeout(() => typesetMath(), 100);
+      const t2 = setTimeout(() => typesetMath(), 400);
+      return () => {
+        clearTimeout(t1);
+        clearTimeout(t2);
+      };
+    }
+  }, [selectedTestPrintAssignment, testPrintActiveSet]);
+
+  const testLockedAssignments = useMemo(() => {
+    return assignments.filter((ass) => {
+      if (ass.testLocked) return true;
+      const rep = scrutinyReports.find((r) => r.assignmentId === ass.id);
+      return Boolean(rep?.testLocked);
+    });
+  }, [assignments, scrutinyReports]);
+
+  const filteredQpDeskAssignments = useMemo(() => {
+    return testLockedAssignments.filter((ass) => {
+      const rep = scrutinyReports.find((r) => r.assignmentId === ass.id);
+      const isFinalized = Boolean(ass.finalized || rep?.finalized);
+
+      if (qpDeskFilter === "finalized" && !isFinalized) return false;
+      if (qpDeskFilter === "pending" && isFinalized) return false;
+
+      if (!qpDeskSearch.trim()) return true;
+      const s = qpDeskSearch.toLowerCase();
+      const code = (ass.subjectCode || "").toLowerCase();
+      const title = (ass.subjectTitle || ass.subjectName || "").toLowerCase();
+      const dept = (ass.department || "").toLowerCase();
+      const setter = (ass.setterName || "").toLowerCase();
+      return code.includes(s) || title.includes(s) || dept.includes(s) || setter.includes(s);
+    });
+  }, [testLockedAssignments, scrutinyReports, qpDeskFilter, qpDeskSearch]);
+
+  const handleDownloadTestPrintDocx = async (ass, setChoice) => {
+    if (!ass) return;
+    setIsGeneratingDocx(true);
+    try {
+      const isSetB = setChoice === "setB";
+      const targetPaper = (isSetB && ass.submittedPaperB)
+        ? ass.submittedPaperB
+        : (ass.submittedPaperA || ass.submittedPaper);
+
+      if (!targetPaper) {
+        alert("Question paper data not found for " + setChoice);
+        return;
+      }
+
+      const matchingReport = scrutinyReports.find((r) => r.assignmentId === ass.id) || null;
+      const overrides = {
+        setChoice: isSetB ? "setB" : "setA",
+        offeringDepartment: testPrintOfferingDept?.trim() || "",
+        qpCode: testPrintQpCode?.trim() || ass.qpCode || ass.subjectCode || "",
+        examSession: ass.examSession || selectedExamSession || "Nov./Dec. 2026",
+        scrutinyReport: matchingReport
+      };
+
+      const docxData = mapPaperToDocxData(ass, targetPaper, overrides);
+      const blob = await generateDocx(docxData);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const cleanCode = (testPrintQpCode || ass.qpCode || ass.subjectCode || "QP").replace(/[^a-zA-Z0-9_-]/g, "");
+      a.download = `QP_${cleanCode}_${(isSetB ? "SETB" : "SETA")}_Formatted.docx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("Docx generation failed:", err);
+      alert("Failed to generate Word document: " + err.message);
+    } finally {
+      setIsGeneratingDocx(false);
+    }
+  };
+
+  const handleMoveToTestLock = async (ass) => {
+    if (!ass?.id) return;
+    setIsMovingToTestLock(true);
+    try {
+      const timestamp = new Date().toISOString();
+      const userEmail = auth?.currentUser?.email || "COE Office";
+
+      await updateDoc(doc(db, "coe_setter_assignments", ass.id), {
+        testLocked: true,
+        testLockedAt: timestamp,
+        testLockedBy: userEmail,
+        actionTakenVisited: true,
+        coeReviewed: true,
+        updatedAt: serverTimestamp()
+      });
+
+      // Optimistically update assignments state
+      setAssignments((prev) =>
+        prev.map((a) =>
+          a.id === ass.id
+            ? {
+                ...a,
+                testLocked: true,
+                testLockedAt: timestamp,
+                testLockedBy: userEmail,
+                actionTakenVisited: true,
+                coeReviewed: true
+              }
+            : a
+        )
+      );
+
+      // Close review paper modal
+      setSelectedReviewAssignment(null);
+
+      // Switch directly to QP Desk tab and filter for this course
+      setActiveTab("qpdesk");
+      setQpDeskFilter("all");
+      if (ass.subjectCode) {
+        setQpDeskSearch(ass.subjectCode);
+      }
+    } catch (err) {
+      console.error("Failed to move to test lock:", err);
+      alert("Failed to lock paper for test printing: " + (err.message || err));
+    } finally {
+      setIsMovingToTestLock(false);
+    }
+  };
+
+  const handleConfirmFinalize = async (ass) => {
+    if (!ass?.id) return;
+    setIsFinalizing(true);
+    try {
+      const timestamp = new Date().toISOString();
+      const userEmail = auth?.currentUser?.email || "COE Office";
+
+      // 1. Update assignment
+      await updateDoc(doc(db, "coe_setter_assignments", ass.id), {
+        finalized: true,
+        finalizedAt: timestamp,
+        finalizedBy: userEmail,
+        updatedAt: timestamp
+      });
+
+      // 2. Update matching scrutiny reports
+      const matchingReports = scrutinyReports.filter((r) => r.assignmentId === ass.id);
+      for (const rep of matchingReports) {
+        await updateDoc(doc(db, "coe_scrutiny_reports", rep.id), {
+          finalized: true,
+          finalizedAt: timestamp,
+          finalizedBy: userEmail,
+          updatedAt: timestamp
+        });
+      }
+
+      setAssignments((prev) =>
+        prev.map((a) => (a.id === ass.id ? { ...a, finalized: true, finalizedAt: timestamp } : a))
+      );
+      setScrutinyReports((prev) =>
+        prev.map((r) => (r.assignmentId === ass.id ? { ...r, finalized: true, finalizedAt: timestamp } : r))
+      );
+
+      setSelectedFinalizeAssignment(null);
+      setFinalizeConfirmText("");
+      alert(`Question Paper ${ass.subjectCode} has been officially finalized and locked!`);
+    } catch (err) {
+      console.error("Failed to finalize assignment:", err);
+      alert("Error finalizing question paper: " + err.message);
+    } finally {
+      setIsFinalizing(false);
+    }
   };
 
   // --------------------------------------------------------------------------
@@ -2264,6 +2695,21 @@ export default function CoeDashboard() {
             <span className={`ml-1 text-[10px] px-2 py-0.5 rounded-full font-black ${activeTab === "scrutiny" ? "bg-amber-400 text-black" : "bg-zinc-100 text-zinc-600"
               }`}>
               {scrutinyMembers.length}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab("qpdesk")}
+            className={`flex items-center gap-2 px-5 py-3 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${activeTab === "qpdesk"
+              ? "bg-[#120c7a] text-white shadow-md"
+              : "text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100"
+              }`}
+          >
+            <Printer className="h-4 w-4 text-emerald-400" />
+            <span>QP Desk</span>
+            <span className={`ml-1 text-[10px] px-2 py-0.5 rounded-full font-black ${activeTab === "qpdesk" ? "bg-emerald-400 text-black" : "bg-zinc-100 text-zinc-600"
+              }`}>
+              {testLockedAssignments.length}
             </span>
           </button>
         </div>
@@ -3262,11 +3708,17 @@ export default function CoeDashboard() {
                     ) : (
                       <>
                         <option value="">-- Choose Mapped Subject ({mappedSubjectsForTab3.length} available) --</option>
-                        {mappedSubjectsForTab3.map(s => (
-                          <option key={s.code} value={s.code}>
-                            {s.code} - {s.title} ({s.deptDisplay} | Sem {s.semester})
-                          </option>
-                        ))}
+                        {mappedSubjectsForTab3.map(s => {
+                          const existingAss = filteredAssignments.find(
+                            (a) => (a.subjectCode === s.code || a.courseCode === s.code) && a.setterName
+                          );
+                          return (
+                            <option key={s.code} value={s.code}>
+                              {s.code} - {s.title} ({s.deptDisplay} | Sem {s.semester})
+                              {existingAss ? ` — [Assigned: ${existingAss.setterName}]` : ""}
+                            </option>
+                          );
+                        })}
                       </>
                     )}
                   </select>
@@ -3833,8 +4285,8 @@ Contact: 94884 93434`}
                 </p>
               </div>
 
-              {/* Filter Switcher */}
-              <div className="flex items-center gap-2">
+              {/* Filter Switcher & Claim Report */}
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setSubmittedTabFilter("all")}
@@ -3857,6 +4309,17 @@ Contact: 94884 93434`}
                 >
                   <FileCheck className="h-3.5 w-3.5" />
                   Moved to COE ({filteredSubmittedAssignments.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsSetterClaimReportModalOpen(true)}
+                  className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-white text-xs font-extrabold transition-all cursor-pointer flex items-center gap-1.5 shadow-xs"
+                  title="View & Download External Setter Remuneration Claim Report (PDF)"
+                >
+                  <FileDown className="h-3.5 w-3.5" />
+                  <span>
+                    Claim Report ({filteredAssignments.filter((a) => hasSetterClaimSubmitted(a)).length})
+                  </span>
                 </button>
               </div>
             </div>
@@ -3987,6 +4450,17 @@ Contact: 94884 93434`}
                             >
                               <FileText className="h-3.5 w-3.5 text-amber-700" /> Order
                             </button>
+
+                            {hasSetterClaimSubmitted(ass) && (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedSetterClaimAssignment(ass)}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer shadow-2xs"
+                                title="View & Print External Setter Remuneration Claim Bill"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Claim
+                              </button>
+                            )}
 
                             {(ass.status === "submitted" || ass.submittedPaper || ass.paperSubmittedAt) && (
                               <button
@@ -4336,6 +4810,16 @@ Contact: 94884 93434`}
               <div className="flex items-center gap-3">
                 <button
                   type="button"
+                  onClick={() => setIsScrutinyMasterReportModalOpen(true)}
+                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white text-xs font-black flex items-center gap-2 shadow-md transition-all cursor-pointer"
+                  title="Generate and Download Official Scrutiny Attendance, Course Allocation & Remuneration Audit Report (PDF)"
+                >
+                  <FileDown className="h-4 w-4 text-amber-300" />
+                  <span>Scrutiny &amp; Claim Report (PDF)</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => openAddScrutinyModal()}
                   className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#120c7a] to-[#2b1fb0] hover:from-[#0e0a61] hover:to-[#22188c] text-white text-xs font-black flex items-center gap-2 shadow-md transition-all cursor-pointer"
                 >
@@ -4412,6 +4896,29 @@ Contact: 94884 93434`}
                                 <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-900 border border-purple-200">
                                   {member.department || "Engineering"}
                                 </span>
+                                {String(member.mode || "").toLowerCase() === "online" ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleScrutinyMode(member)}
+                                    className="text-[10px] font-extrabold px-2.5 py-0.5 rounded-full bg-sky-100 hover:bg-sky-200 text-sky-900 border border-sky-300 flex items-center gap-1 shadow-2xs transition-all cursor-pointer"
+                                    title="Online Mode: Click to switch to Physical Mode"
+                                  >
+                                    <Globe className="h-3 w-3 text-sky-600" />
+                                    <span>Online Mode</span>
+                                    <span className="text-[9px] text-sky-700 font-bold ml-0.5 underline">Switch</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleScrutinyMode(member)}
+                                    className="text-[10px] font-extrabold px-2.5 py-0.5 rounded-full bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 flex items-center gap-1 shadow-2xs transition-all cursor-pointer"
+                                    title="Physical Mode: Click to switch to Online Mode (TA will be reduced to ₹0.00)"
+                                  >
+                                    <Building2 className="h-3 w-3 text-emerald-600" />
+                                    <span>Physical Mode</span>
+                                    <span className="text-[9px] text-emerald-700 font-bold ml-0.5 underline">Switch</span>
+                                  </button>
+                                )}
                               </div>
                               <p className="text-xs font-semibold text-zinc-600">
                                 {member.affiliation || "Member, Scrutiny Committee"} • Email: <strong>{member.email}</strong> {member.phone ? `• Ph: ${member.phone}` : ""}
@@ -4442,13 +4949,67 @@ Contact: 94884 93434`}
 
                             <button
                               type="button"
-                              onClick={() => handleShareWhatsAppScrutinyLink(member)}
-                              className="px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                              title="Share Scrutiny Portal credentials via WhatsApp"
+                              onClick={() => handleSendEmailScrutinyLink(member)}
+                              className="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-300 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                              title={`Send Scrutiny Portal credentials to ${member.email}`}
                             >
-                              <Share2 className="h-3.5 w-3.5 text-emerald-600" />
-                              <span className="hidden sm:inline">WhatsApp</span>
+                              <Mail className="h-3.5 w-3.5 text-blue-600" />
+                              <span className="hidden sm:inline">Send Email</span>
                             </button>
+
+                            {/* Acceptance Form / Appointment Order Dossier Button */}
+                            {member.accepted ? (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedScrutinyDossierMember(member)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                                title="View Official Signed Form of Acceptance"
+                              >
+                                <FileCheck2 className="h-3.5 w-3.5 text-emerald-600" />
+                                <span>Acceptance Form</span>
+                                <span className="text-[10px] bg-emerald-200/80 text-emerald-900 font-extrabold px-1.5 py-0.5 rounded-full">
+                                  Signed ✓
+                                </span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedScrutinyDossierMember(member)}
+                                className="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                                title="View Official Appointment Order (Acceptance Pending)"
+                              >
+                                <FileText className="h-3.5 w-3.5 text-amber-600" />
+                                <span>Appointment Order</span>
+                                <span className="text-[10px] bg-amber-200/80 text-amber-900 font-medium px-1.5 py-0.5 rounded-full">
+                                  Pending
+                                </span>
+                              </button>
+                            )}
+
+                            {/* Remuneration Claim Form Button for Scrutiny Member (Visible only after submission) */}
+                            {(() => {
+                              const isClaimDone = Boolean(
+                                member.claimSubmitted === true ||
+                                String(member.claimStatus || "").toUpperCase() === "SUBMITTED" ||
+                                member.claimSubmittedAt ||
+                                (member.claimGeneratedAt && member.bankDetails?.accountNumber)
+                              );
+                              if (!isClaimDone) return null;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedClaimMember(member)}
+                                  className="px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs border bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300"
+                                  title="View Official Remuneration Claim Form (Submitted & Verified)"
+                                >
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                                  <span>Claim Form</span>
+                                  <span className="text-[10px] bg-emerald-200/80 text-emerald-900 font-extrabold px-1.5 py-0.5 rounded-full">
+                                    Submitted ✓
+                                  </span>
+                                </button>
+                              );
+                            })()}
 
                             <button
                               type="button"
@@ -4537,7 +5098,7 @@ Contact: 94884 93434`}
 
                                         <td className="p-3 text-center">
                                           {(() => {
-                                            const allocatedScope = member.allocatedQpSets?.[ass.id] || (numSets === 2 ? "both" : "setA");
+                                            const allocatedScope = member.allocatedQpSets?.[ass.id] || "setA";
                                             if (allocatedScope === "setA") {
                                               return (
                                                 <span className="inline-flex items-center gap-1 text-[10px] font-black px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200" title="Only Set A allocated for scrutiny">
@@ -4581,7 +5142,7 @@ Contact: 94884 93434`}
                                                   setSelectedScrutinyReport(report);
                                                   setSelectedScrutinyAssignment({
                                                     ...ass,
-                                                    allocatedSets: member.allocatedQpSets?.[ass.id] || (numSets === 2 ? "both" : "setA")
+                                                    allocatedSets: member.allocatedQpSets?.[ass.id] || "setA"
                                                   });
                                                 }}
                                                 className="px-3 py-1.5 rounded-xl bg-[#120c7a] hover:bg-[#1a129e] text-white text-xs font-bold flex items-center gap-1 shadow-2xs transition-all cursor-pointer"
@@ -4609,6 +5170,311 @@ Contact: 94884 93434`}
                       </div>
                     );
                   })}
+              </div>
+            )}
+
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB 7: QP DESK (TEST LOCKED QUESTION PAPERS, TEST PRINT, FINALIZATION)   */}
+        {/* ========================================================================= */}
+        {activeTab === "qpdesk" && (
+          <div className="space-y-6">
+
+            {/* QP Desk Institutional Banner */}
+            <div className="p-6 sm:p-8 rounded-3xl bg-gradient-to-r from-[#120c7a] via-[#1a129e] to-[#2517b8] text-white shadow-xl relative overflow-hidden">
+              <div className="absolute top-0 right-0 w-80 h-80 bg-white/5 rounded-full blur-3xl pointer-events-none" />
+              <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+                <div>
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 text-amber-300 text-xs font-bold mb-3 border border-white/15 shadow-inner">
+                    <Printer className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Autonomous Examination Question Paper Desk</span>
+                  </div>
+                  <h2 className="text-2xl sm:text-3xl font-black tracking-tight text-white">
+                    Question Paper Desk (QP Desk)
+                  </h2>
+                  <p className="text-sm text-blue-100 max-w-2xl mt-1.5 leading-relaxed font-medium">
+                    Question Papers locked from Scrutiny are aggregated here. Review <strong>Test Prints</strong> in the official Autonomous format (Word .docx &amp; Print Preview), verify Bloom's levels and equation layouts, and <strong>Finalize</strong> papers to permanently lock master copies for secure printing.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0 flex-wrap">
+                  <div className="px-4 py-3 rounded-2xl bg-white/10 backdrop-blur-xs border border-white/20 text-center min-w-[120px]">
+                    <span className="text-[10px] font-black uppercase text-blue-200 block tracking-wider">Test Locked</span>
+                    <span className="text-2xl font-black text-amber-300">{testLockedAssignments.length}</span>
+                  </div>
+                  <div className="px-4 py-3 rounded-2xl bg-white/10 backdrop-blur-xs border border-white/20 text-center min-w-[120px]">
+                    <span className="text-[10px] font-black uppercase text-blue-200 block tracking-wider">Finalized 🔒</span>
+                    <span className="text-2xl font-black text-emerald-400">
+                      {testLockedAssignments.filter(a => a.finalized || scrutinyReports.some(r => r.assignmentId === a.id && r.finalized)).length}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* QP Desk Metrics Strip */}
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+              <div className="p-5 rounded-3xl bg-white border border-zinc-200/80 shadow-xs flex items-center justify-between">
+                <div>
+                  <span className="text-[11px] font-black text-zinc-400 uppercase tracking-wider block">
+                    Total Test-Locked QPs
+                  </span>
+                  <h3 className="text-2xl font-black text-[#120c7a] mt-1">
+                    {testLockedAssignments.length}
+                  </h3>
+                </div>
+                <div className="w-12 h-12 rounded-2xl bg-blue-50 text-[#120c7a] flex items-center justify-center shrink-0">
+                  <Lock className="h-6 w-6 text-purple-700" />
+                </div>
+              </div>
+
+              <div className="p-5 rounded-3xl bg-white border border-zinc-200/80 shadow-xs flex items-center justify-between">
+                <div>
+                  <span className="text-[11px] font-black text-zinc-400 uppercase tracking-wider block">
+                    Pending Finalization
+                  </span>
+                  <h3 className="text-2xl font-black text-amber-600 mt-1">
+                    {testLockedAssignments.filter(a => !a.finalized && !scrutinyReports.some(r => r.assignmentId === a.id && r.finalized)).length}
+                  </h3>
+                </div>
+                <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+                  <Clock className="h-6 w-6" />
+                </div>
+              </div>
+
+              <div className="p-5 rounded-3xl bg-white border border-zinc-200/80 shadow-xs flex items-center justify-between">
+                <div>
+                  <span className="text-[11px] font-black text-zinc-400 uppercase tracking-wider block">
+                    Officially Finalized
+                  </span>
+                  <h3 className="text-2xl font-black text-emerald-600 mt-1">
+                    {testLockedAssignments.filter(a => a.finalized || scrutinyReports.some(r => r.assignmentId === a.id && r.finalized)).length}
+                  </h3>
+                </div>
+                <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="h-6 w-6" />
+                </div>
+              </div>
+
+              <div className="p-5 rounded-3xl bg-white border border-zinc-200/80 shadow-xs flex items-center justify-between">
+                <div>
+                  <span className="text-[11px] font-black text-zinc-400 uppercase tracking-wider block">
+                    Examination Session
+                  </span>
+                  <h3 className="text-sm font-black text-zinc-800 mt-1 truncate max-w-[150px]" title={selectedExamSession}>
+                    {selectedExamSession || "Nov. / Dec. 2026"}
+                  </h3>
+                </div>
+                <div className="w-12 h-12 rounded-2xl bg-purple-50 text-purple-700 flex items-center justify-center shrink-0">
+                  <Calendar className="h-6 w-6" />
+                </div>
+              </div>
+            </div>
+
+            {/* Filter and Search Bar */}
+            <div className="p-4 bg-white rounded-3xl border border-zinc-200/80 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="relative flex-1 max-w-md">
+                <Search className="h-4 w-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={qpDeskSearch}
+                  onChange={(e) => setQpDeskSearch(e.target.value)}
+                  placeholder="Search by course code, title, department, or setter..."
+                  className="w-full pl-10 pr-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium text-zinc-900 focus:outline-none focus:border-[#120c7a] focus:bg-white transition-all"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+                <button
+                  type="button"
+                  onClick={() => setQpDeskFilter("all")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    qpDeskFilter === "all"
+                      ? "bg-[#120c7a] text-white shadow-2xs"
+                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200"
+                  }`}
+                >
+                  All Locked ({testLockedAssignments.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQpDeskFilter("pending")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    qpDeskFilter === "pending"
+                      ? "bg-amber-600 text-white shadow-2xs"
+                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200"
+                  }`}
+                >
+                  Pending Finalize
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQpDeskFilter("finalized")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    qpDeskFilter === "finalized"
+                      ? "bg-emerald-600 text-white shadow-2xs"
+                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200"
+                  }`}
+                >
+                  Finalized 🔒
+                </button>
+              </div>
+            </div>
+
+            {/* Test Locked Question Papers Table */}
+            {filteredQpDeskAssignments.length === 0 ? (
+              <div className="p-12 text-center bg-white rounded-3xl border border-dashed border-zinc-300">
+                <div className="w-16 h-16 rounded-full bg-purple-50 text-purple-700 mx-auto flex items-center justify-center mb-4">
+                  <Printer className="h-8 w-8 text-[#120c7a]" />
+                </div>
+                <h4 className="text-base font-black text-zinc-800">
+                  {testLockedAssignments.length === 0 ? "No Question Papers Test-Locked Yet" : "No Matching Question Papers Found"}
+                </h4>
+                <p className="text-xs text-zinc-500 max-w-md mx-auto mt-1 leading-relaxed">
+                  {testLockedAssignments.length === 0
+                    ? "When you review question papers in the QP Scrutiny Board and click 'Test Lock', they will automatically appear here on the QP Desk for Test Printing and Finalization."
+                    : "Try adjusting your search query or filter."}
+                </p>
+              </div>
+            ) : (
+              <div className="bg-white rounded-3xl border border-zinc-200 shadow-sm overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-zinc-50/80 border-b border-zinc-200 text-zinc-600 font-extrabold uppercase text-[11px] tracking-wider">
+                        <th className="p-4">Course Code &amp; Title</th>
+                        <th className="p-4">Department / Reg</th>
+                        <th className="p-4">External Setter</th>
+                        <th className="p-4 text-center">Sets Available</th>
+                        <th className="p-4 text-center">Status</th>
+                        <th className="p-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100 font-sans">
+                      {filteredQpDeskAssignments.map((ass) => {
+                        const matchingReport = scrutinyReports.find((r) => r.assignmentId === ass.id);
+                        const isFinalized = Boolean(ass.finalized || matchingReport?.finalized);
+                        const hasTwoSets = Boolean(
+                          ass.submittedPaperB ||
+                          ass.numSets === 2 ||
+                          matchingReport?.setB?.length > 0
+                        );
+
+                        return (
+                          <tr key={ass.id} className="hover:bg-zinc-50/80 transition-colors">
+                            <td className="p-4 align-middle">
+                              <div className="flex items-center gap-2 mb-1">
+                                <span className="px-2 py-0.5 rounded-md font-mono font-black text-[11px] bg-blue-50 text-[#120c7a] border border-blue-200">
+                                  {ass.subjectCode}
+                                </span>
+                                {isFinalized && (
+                                  <span className="px-2 py-0.5 rounded-md font-black text-[10px] bg-purple-100 text-purple-900 border border-purple-300 inline-flex items-center gap-1">
+                                    <Lock className="h-2.5 w-2.5 text-purple-700" /> Finalized
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-extrabold text-zinc-900 text-sm block">
+                                {ass.subjectTitle || ass.subjectName}
+                              </span>
+                              <span className="text-[11px] text-zinc-400 font-medium">
+                                Session: {ass.examSession || selectedExamSession || "Nov. / Dec. 2026"}
+                              </span>
+                            </td>
+
+                            <td className="p-4 align-middle">
+                              <span className="font-bold text-zinc-800 block text-xs">
+                                {ass.department}
+                              </span>
+                              <span className="text-[11px] text-zinc-500 font-medium">
+                                Regulation: R-{ass.regulation || "2021"} • Sem: {ass.semester || "V"}
+                              </span>
+                            </td>
+
+                            <td className="p-4 align-middle">
+                              <span className="font-bold text-zinc-800 block text-xs">
+                                {ass.setterName || "External Setter"}
+                              </span>
+                              <span className="text-[11px] text-zinc-500 truncate block max-w-xs" title={ass.setterCollege}>
+                                {ass.setterCollege || "Confidential Institution"}
+                              </span>
+                            </td>
+
+                            <td className="p-4 text-center align-middle">
+                              {hasTwoSets ? (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-black px-2.5 py-0.5 rounded-full bg-purple-50 text-purple-800 border border-purple-200">
+                                  <span>Set A &amp; Set B</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-black px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200">
+                                  <span>Set A Only</span>
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="p-4 text-center align-middle">
+                              <div className="space-y-1">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-purple-50 text-purple-900 border border-purple-300 shadow-2xs">
+                                  <Lock className="h-3 w-3 text-purple-700" />
+                                  Test Locked 🔒
+                                </span>
+                                {isFinalized ? (
+                                  <span className="block text-[10px] font-black text-emerald-700">
+                                    Finalized ✓
+                                  </span>
+                                ) : (
+                                  <span className="block text-[10px] font-bold text-amber-700">
+                                    Ready to Finalize
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="p-4 text-right align-middle">
+                              <div className="flex items-center justify-end gap-2 flex-wrap">
+                                {/* Test Print Button */}
+                                <button
+                                  type="button"
+                                  onClick={() => handleInitiateTestPrint(ass)}
+                                  className="px-3.5 py-2 rounded-xl bg-[#120c7a] hover:bg-[#1a129e] text-white text-xs font-bold flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer"
+                                  title="Test Print Official Autonomous Question Paper format"
+                                >
+                                  <Printer className="h-3.5 w-3.5 text-amber-300" />
+                                  <span>Test Print</span>
+                                </button>
+
+                                {/* Finalise Button */}
+                                {isFinalized ? (
+                                  <span
+                                    className="px-3 py-2 rounded-xl bg-purple-100 text-purple-900 border border-purple-300 font-black text-xs inline-flex items-center gap-1.5 shadow-2xs cursor-default"
+                                    title="Question paper is finalized and permanently locked"
+                                  >
+                                    <Lock className="h-3.5 w-3.5 text-purple-700" />
+                                    <span>Finalized 🔒</span>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedFinalizeAssignment(ass);
+                                      setFinalizeConfirmText("");
+                                    }}
+                                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                                    title="Finalize Question Paper (Type 'confirm' to lock permanently)"
+                                  >
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-white" />
+                                    <span>Finalise</span>
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 
@@ -4748,6 +5614,60 @@ Contact: 94884 93434`}
                       />
                     </div>
 
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-zinc-700 mb-1">
+                          Date of Scrutiny *
+                        </label>
+                        <input
+                          type="date"
+                          required
+                          value={scrutinyDate}
+                          onChange={(e) => setScrutinyDate(e.target.value)}
+                          className="w-full bg-white border border-zinc-300 rounded-xl px-3.5 py-2.5 text-xs text-zinc-800 font-semibold focus:outline-none focus:border-[#120c7a] focus:ring-2 focus:ring-[#120c7a]/10 transition-all"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-zinc-700 mb-1 flex items-center justify-between">
+                          <span>Scrutiny Mode *</span>
+                          <span className={`text-[10px] font-black px-1.5 py-0.2 rounded ${
+                            scrutinyMode === "Online"
+                              ? "bg-sky-100 text-sky-800"
+                              : "bg-emerald-100 text-emerald-800"
+                          }`}>
+                            {scrutinyMode === "Online" ? "TA Not Valid" : "TA Allowed"}
+                          </span>
+                        </label>
+                        <select
+                          value={scrutinyMode}
+                          onChange={(e) => setScrutinyMode(e.target.value)}
+                          className="w-full bg-white border border-zinc-300 rounded-xl px-3.5 py-2.5 text-xs text-zinc-800 font-bold focus:outline-none focus:border-[#120c7a] focus:ring-2 focus:ring-[#120c7a]/10 transition-all"
+                        >
+                          <option value="Physical">Physical (In-Person / TA Allowed)</option>
+                          <option value="Online">Online (Virtual / TA Not Valid)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className={`p-2.5 rounded-xl border text-[11px] font-semibold flex items-center gap-2 ${
+                      scrutinyMode === "Online"
+                        ? "bg-sky-50 border-sky-200 text-sky-900"
+                        : "bg-emerald-50 border-emerald-200 text-emerald-900"
+                    }`}>
+                      {scrutinyMode === "Online" ? (
+                        <>
+                          <Globe className="h-4 w-4 text-sky-600 shrink-0" />
+                          <span><strong>Online Mode:</strong> Travelling Allowance (TA) is strictly not valid / ₹0.00 on the remuneration claim form.</span>
+                        </>
+                      ) : (
+                        <>
+                          <Building2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                          <span><strong>Physical Mode:</strong> Travelling Allowance (TA) is valid and computed based on travel distance (km).</span>
+                        </>
+                      )}
+                    </div>
+
                     <div>
                       <label className="block text-xs font-bold text-zinc-700 mb-1">
                         Confidential Access Key / Password *
@@ -4775,182 +5695,311 @@ Contact: 94884 93434`}
 
                   {/* Column 2: Question Paper Allocation (Span 7) */}
                   <div className="lg:col-span-7 space-y-3.5 flex flex-col">
-                    <div className="flex items-center justify-between border-b border-zinc-200 pb-2.5">
-                      <div className="flex items-center gap-2">
-                        <Layers className="h-4.5 w-4.5 text-[#120c7a]" />
-                        <h4 className="font-extrabold text-xs text-zinc-900 uppercase tracking-wider">
-                          Allocate Question Papers for Inspection
-                        </h4>
-                      </div>
-                      <span className={`text-xs font-black px-3 py-1 rounded-full border shadow-2xs ${
-                        allocatedQpIds.length >= 10
-                          ? "bg-rose-100 text-rose-800 border-rose-300"
-                          : "bg-indigo-50 text-indigo-900 border-indigo-200"
-                      }`}>
-                        {allocatedQpIds.length} / 10 Selected (Max 10)
-                      </span>
-                    </div>
+                    {(() => {
+                      // Helper to check if an assignment is already allocated to another member
+                      const getAssignmentAllocInfo = (ass) => {
+                        const otherMember = scrutinyMembers.find(
+                          (m) => (!editingScrutinyMember || m.id !== editingScrutinyMember.id) &&
+                                 Array.isArray(m.allocatedQpIds) &&
+                                 m.allocatedQpIds.includes(ass.id)
+                        );
+                        if (otherMember) {
+                          return {
+                            isAllocatedToOther: true,
+                            memberName: otherMember.name || "Scrutiny Member",
+                            memberDept: otherMember.department || "",
+                            memberAffiliation: otherMember.affiliation || "",
+                            memberId: otherMember.id
+                          };
+                        }
+                        if (ass.scrutinyMemberId && (!editingScrutinyMember || ass.scrutinyMemberId !== editingScrutinyMember.id)) {
+                          const matched = scrutinyMembers.find((m) => m.id === ass.scrutinyMemberId);
+                          return {
+                            isAllocatedToOther: true,
+                            memberName: matched?.name || ass.scrutinyAllocatedTo || "Scrutiny Member",
+                            memberDept: matched?.department || "",
+                            memberAffiliation: matched?.affiliation || ass.scrutinyMemberAffiliation || "",
+                            memberId: ass.scrutinyMemberId
+                          };
+                        }
+                        return {
+                          isAllocatedToOther: false,
+                          memberName: "",
+                          memberDept: "",
+                          memberAffiliation: "",
+                          memberId: null
+                        };
+                      };
 
-                    <div className="relative">
-                      <Search className="h-4 w-4 text-zinc-400 absolute left-3.5 top-3" />
-                      <input
-                        type="text"
-                        value={qpAllocationSearch}
-                        onChange={(e) => setQpAllocationSearch(e.target.value)}
-                        placeholder="Search by course code, title, department, or external setter..."
-                        className="w-full pl-10 pr-4 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-xs font-medium text-zinc-800 placeholder-zinc-400 focus:outline-none focus:border-[#120c7a] focus:bg-white shadow-2xs transition-all"
-                      />
-                    </div>
+                      const totalSubmittedQps = filteredSubmittedAssignments.length;
+                      const availableQpsCount = filteredSubmittedAssignments.filter((ass) => !getAssignmentAllocInfo(ass).isAllocatedToOther).length;
+                      const alreadyAllocatedQpsCount = totalSubmittedQps - availableQpsCount;
 
-                    {/* Scrollable List of Available Submitted QPs */}
-                    <div className="max-h-[460px] min-h-[360px] overflow-y-auto border border-zinc-200 rounded-2xl p-3 bg-slate-50/60 space-y-3">
-                      {filteredSubmittedAssignments.length === 0 ? (
-                        <div className="p-12 text-center text-xs text-zinc-400 font-bold">
-                          No submitted question papers available for allocation.
-                        </div>
-                      ) : (
-                        filteredSubmittedAssignments
-                          .filter((ass) => {
-                            if (!qpAllocationSearch) return true;
-                            const term = qpAllocationSearch.toLowerCase();
-                            return (
-                              (ass.subjectCode || "").toLowerCase().includes(term) ||
-                              (ass.subjectTitle || "").toLowerCase().includes(term) ||
-                              (ass.department || "").toLowerCase().includes(term) ||
-                              (ass.setterName || "").toLowerCase().includes(term)
-                            );
-                          })
-                          .map((ass) => {
-                            const isSelected = allocatedQpIds.includes(ass.id);
-                            const hasTwoSets = Number(ass.numSets) === 2 || Boolean(ass.submittedPaperB || ass.draftPaperB);
-                            const currentChosenSet = allocatedQpSets[ass.id] || "both";
+                      const displayedAllocationAssignments = filteredSubmittedAssignments.filter((ass) => {
+                        const allocInfo = getAssignmentAllocInfo(ass);
+                        if (qpAllocationFilter === "available" && allocInfo.isAllocatedToOther) return false;
+                        if (qpAllocationFilter === "allocated" && !allocInfo.isAllocatedToOther) return false;
+                        if (!qpAllocationSearch) return true;
+                        const term = qpAllocationSearch.toLowerCase();
+                        return (
+                          (ass.subjectCode || "").toLowerCase().includes(term) ||
+                          (ass.subjectTitle || "").toLowerCase().includes(term) ||
+                          (ass.department || "").toLowerCase().includes(term) ||
+                          (ass.setterName || "").toLowerCase().includes(term) ||
+                          (allocInfo.memberName || "").toLowerCase().includes(term)
+                        );
+                      });
 
-                            return (
-                              <div
-                                key={ass.id}
-                                onClick={() => handleToggleQpAllocation(ass.id)}
-                                className={`p-4 rounded-2xl transition-all cursor-pointer flex flex-col gap-2.5 ${
-                                  isSelected
-                                    ? "bg-indigo-50/90 border-2 border-indigo-600 shadow-sm"
-                                    : "bg-white hover:bg-slate-50/90 border border-zinc-200 shadow-2xs"
+                      return (
+                        <>
+                          <div className="flex items-center justify-between border-b border-zinc-200 pb-2.5">
+                            <div className="flex items-center gap-2">
+                              <Layers className="h-4.5 w-4.5 text-[#120c7a]" />
+                              <h4 className="font-extrabold text-xs text-zinc-900 uppercase tracking-wider">
+                                Allocate Question Papers for Inspection
+                              </h4>
+                            </div>
+                            <span className={`text-xs font-black px-3 py-1 rounded-full border shadow-2xs ${
+                              allocatedQpIds.length >= 10
+                                ? "bg-rose-100 text-rose-800 border-rose-300"
+                                : "bg-indigo-50 text-indigo-900 border-indigo-200"
+                            }`}>
+                              {allocatedQpIds.length} / 10 Selected (Max 10)
+                            </span>
+                          </div>
+
+                          {/* Filter / Search Bar */}
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                            <div className="relative flex-1">
+                              <Search className="h-4 w-4 text-zinc-400 absolute left-3.5 top-3" />
+                              <input
+                                type="text"
+                                value={qpAllocationSearch}
+                                onChange={(e) => setQpAllocationSearch(e.target.value)}
+                                placeholder="Search by course code, title, setter, or allocated member..."
+                                className="w-full pl-10 pr-4 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-xs font-medium text-zinc-800 placeholder-zinc-400 focus:outline-none focus:border-[#120c7a] focus:bg-white shadow-2xs transition-all"
+                              />
+                            </div>
+
+                            {/* Filter Pills */}
+                            <div className="flex items-center gap-1 bg-zinc-100 p-1 rounded-xl border border-zinc-200 shrink-0 text-xs">
+                              <button
+                                type="button"
+                                onClick={() => setQpAllocationFilter("all")}
+                                className={`px-2.5 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                                  qpAllocationFilter === "all"
+                                    ? "bg-white text-zinc-900 shadow-2xs"
+                                    : "text-zinc-600 hover:text-zinc-900"
                                 }`}
                               >
-                                {/* Row 1: Header (Code, Badges, Action Button) */}
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                                    <input
-                                      type="checkbox"
-                                      checked={isSelected}
-                                      onChange={() => {}} // Handled by parent click
-                                      className="h-4.5 w-4.5 rounded text-[#120c7a] border-zinc-300 focus:ring-blue-500 cursor-pointer pointer-events-none shrink-0"
-                                    />
-                                    <span className="font-mono text-xs font-black px-2.5 py-0.5 rounded-lg bg-indigo-100 text-[#120c7a] border border-indigo-200 shrink-0">
-                                      {ass.subjectCode}
-                                    </span>
-                                    <span className="text-xs font-bold text-zinc-600 truncate" title={`${ass.department} ${ass.regulation ? `(R-${ass.regulation})` : ""}`}>
-                                      • {ass.department} {ass.regulation ? `(R-${ass.regulation})` : ""}
-                                    </span>
-                                  </div>
+                                All ({totalSubmittedQps})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setQpAllocationFilter("available")}
+                                className={`px-2.5 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                                  qpAllocationFilter === "available"
+                                    ? "bg-emerald-600 text-white shadow-2xs"
+                                    : "text-emerald-700 hover:text-emerald-900 hover:bg-emerald-50"
+                                }`}
+                              >
+                                Available ({availableQpsCount})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setQpAllocationFilter("allocated")}
+                                className={`px-2.5 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                                  qpAllocationFilter === "allocated"
+                                    ? "bg-amber-600 text-white shadow-2xs"
+                                    : "text-amber-700 hover:text-amber-900 hover:bg-amber-50"
+                                }`}
+                              >
+                                Allocated ({alreadyAllocatedQpsCount})
+                              </button>
+                            </div>
+                          </div>
 
-                                  <div className="flex items-center gap-2 shrink-0">
-                                    {hasTwoSets && (
-                                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-purple-100 text-purple-900 border border-purple-200 shrink-0">
-                                        2 Sets (A &amp; B)
-                                      </span>
-                                    )}
-                                    <span className={`text-[11px] font-black px-3 py-1 rounded-lg transition-all shrink-0 ${
-                                      isSelected
-                                        ? "bg-[#120c7a] text-white shadow-2xs"
-                                        : "bg-zinc-100 hover:bg-[#120c7a] hover:text-white text-zinc-700 border border-zinc-300"
-                                    }`}>
-                                      {isSelected ? "Selected ✓" : "+ Add Paper"}
-                                    </span>
-                                  </div>
-                                </div>
-
-                                {/* Row 2: Prominent Course Title */}
-                                <div className="pl-6.5">
-                                  <h4 className="text-sm font-extrabold text-zinc-900 leading-snug">
-                                    {ass.subjectTitle}
-                                  </h4>
-                                </div>
-
-                                {/* Row 3: Meta Strip (Setter & Session Info filling the card) */}
-                                <div className="pl-6.5 flex items-center justify-between text-[11px] text-zinc-500 font-medium pt-1 border-t border-zinc-100 gap-2">
-                                  <div className="flex items-center gap-1.5 truncate min-w-0 flex-1">
-                                    <span className="text-zinc-400 shrink-0">Setter:</span>
-                                    <strong className="text-zinc-800 font-bold truncate">
-                                      {ass.setterName || "External Setter"}
-                                    </strong>
-                                    {ass.setterCollege && (
-                                      <span className="text-zinc-400 truncate">({ass.setterCollege})</span>
-                                    )}
-                                  </div>
-                                  <span className="shrink-0 text-zinc-400 font-medium">
-                                    {ass.examSession || "Nov./Dec. 2026"}
-                                  </span>
-                                </div>
-
-                                {/* Row 4: Set Allocation Selector if Course has 2 Sets */}
-                                {hasTwoSets && isSelected && (
-                                  <div
-                                    className="mt-1.5 pt-2 border-t border-indigo-200/80 bg-indigo-50/50 p-2.5 rounded-xl border border-indigo-200/60"
-                                    onClick={(e) => e.stopPropagation()}
-                                  >
-                                    <div className="flex items-center justify-between mb-1.5">
-                                      <span className="text-[11px] font-black uppercase tracking-wider text-[#120c7a] flex items-center gap-1.5">
-                                        <Split className="h-3.5 w-3.5 text-indigo-700" />
-                                        <span>Scrutiny Allocation Scope:</span>
-                                      </span>
-                                      <span className="text-[10px] font-bold text-indigo-900 bg-white px-2 py-0.5 rounded-md border border-indigo-100">
-                                        {currentChosenSet === "both" ? "Both Sets (A & B)" : currentChosenSet === "setA" ? "Set A Only" : "Set B Only"}
-                                      </span>
-                                    </div>
-                                    <div className="grid grid-cols-3 gap-1.5 w-full bg-white p-1 rounded-lg border border-indigo-200 shadow-2xs">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleSelectSetForQp(ass.id, "both")}
-                                        className={`w-full py-1.5 px-1 rounded-md text-[11px] font-black transition-all cursor-pointer text-center truncate ${
-                                          currentChosenSet === "both"
-                                            ? "bg-[#120c7a] text-white shadow-xs"
-                                            : "text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100"
-                                        }`}
-                                        title="Allocate Both Sets (A & B)"
-                                      >
-                                        Both Sets (A &amp; B)
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleSelectSetForQp(ass.id, "setA")}
-                                        className={`w-full py-1.5 px-1 rounded-md text-[11px] font-black transition-all cursor-pointer text-center truncate ${
-                                          currentChosenSet === "setA"
-                                            ? "bg-[#120c7a] text-white shadow-xs"
-                                            : "text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100"
-                                        }`}
-                                        title="Allocate Set A Only"
-                                      >
-                                        Set A Only
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleSelectSetForQp(ass.id, "setB")}
-                                        className={`w-full py-1.5 px-1 rounded-md text-[11px] font-black transition-all cursor-pointer text-center truncate ${
-                                          currentChosenSet === "setB"
-                                            ? "bg-[#120c7a] text-white shadow-xs"
-                                            : "text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100"
-                                        }`}
-                                        title="Allocate Set B Only"
-                                      >
-                                        Set B Only
-                                      </button>
-                                    </div>
-                                  </div>
-                                )}
+                          {/* Scrollable List of Available Submitted QPs */}
+                          <div className="max-h-[460px] min-h-[360px] overflow-y-auto border border-zinc-200 rounded-2xl p-3 bg-slate-50/60 space-y-3">
+                            {displayedAllocationAssignments.length === 0 ? (
+                              <div className="p-12 text-center text-xs text-zinc-400 font-bold">
+                                {qpAllocationFilter === "available"
+                                  ? "No available unallocated question papers found."
+                                  : qpAllocationFilter === "allocated"
+                                  ? "No allocated question papers found."
+                                  : "No matching question papers found."}
                               </div>
-                            );
-                          })
-                      )}
-                    </div>
+                            ) : (
+                              displayedAllocationAssignments.map((ass) => {
+                                const allocInfo = getAssignmentAllocInfo(ass);
+                                const isSelected = allocatedQpIds.includes(ass.id);
+                                const hasTwoSets = Number(ass.numSets) === 2 || Boolean(ass.submittedPaperB || ass.draftPaperB);
+                                const currentChosenSet = allocatedQpSets[ass.id] || "setA";
+
+                                return (
+                                  <div
+                                    key={ass.id}
+                                    onClick={() => {
+                                      if (!allocInfo.isAllocatedToOther) {
+                                        handleToggleQpAllocation(ass.id);
+                                      }
+                                    }}
+                                    className={`p-4 rounded-2xl transition-all flex flex-col gap-2.5 ${
+                                      allocInfo.isAllocatedToOther
+                                        ? "bg-slate-100/75 border border-slate-300/80 cursor-not-allowed opacity-90 select-none shadow-none"
+                                        : isSelected
+                                        ? "bg-indigo-50/90 border-2 border-indigo-600 shadow-sm cursor-pointer"
+                                        : "bg-white hover:bg-slate-50/90 border border-zinc-200 shadow-2xs cursor-pointer"
+                                    }`}
+                                  >
+                                    {/* Row 1: Header (Code, Badges, Action Button) */}
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                                        <input
+                                          type="checkbox"
+                                          checked={isSelected}
+                                          disabled={allocInfo.isAllocatedToOther}
+                                          onChange={() => {}}
+                                          className={`h-4.5 w-4.5 rounded text-[#120c7a] border-zinc-300 focus:ring-blue-500 shrink-0 ${
+                                            allocInfo.isAllocatedToOther
+                                              ? "opacity-30 cursor-not-allowed"
+                                              : "cursor-pointer pointer-events-none"
+                                          }`}
+                                        />
+                                        <span className={`font-mono text-xs font-black px-2.5 py-0.5 rounded-lg border shrink-0 ${
+                                          allocInfo.isAllocatedToOther
+                                            ? "bg-zinc-200/80 text-zinc-600 border-zinc-300"
+                                            : "bg-indigo-100 text-[#120c7a] border border-indigo-200"
+                                        }`}>
+                                          {ass.subjectCode}
+                                        </span>
+                                        <span className="text-xs font-bold text-zinc-600 truncate" title={`${ass.department} ${ass.regulation ? `(R-${ass.regulation})` : ""}`}>
+                                          • {ass.department} {ass.regulation ? `(R-${ass.regulation})` : ""}
+                                        </span>
+                                      </div>
+
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        {hasTwoSets && (
+                                          <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-purple-100 text-purple-900 border border-purple-200 shrink-0">
+                                            2 Sets (A &amp; B)
+                                          </span>
+                                        )}
+                                        {allocInfo.isAllocatedToOther ? (
+                                          <span
+                                            className="text-[11px] font-black px-3 py-1 rounded-lg bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs flex items-center gap-1.5 shrink-0"
+                                            title={`This paper is already allocated to ${allocInfo.memberName}`}
+                                          >
+                                            <Lock className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+                                            <span>Allocated to: <strong className="font-black underline decoration-amber-500">{allocInfo.memberName}</strong></span>
+                                          </span>
+                                        ) : (
+                                          <span className={`text-[11px] font-black px-3 py-1 rounded-lg transition-all shrink-0 ${
+                                            isSelected
+                                              ? "bg-[#120c7a] text-white shadow-2xs"
+                                              : "bg-zinc-100 hover:bg-[#120c7a] hover:text-white text-zinc-700 border border-zinc-300"
+                                          }`}>
+                                            {isSelected ? "Selected ✓" : "+ Add Paper"}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    {/* Row 2: Prominent Course Title */}
+                                    <div className="pl-6.5">
+                                      <h4 className={`text-sm font-extrabold leading-snug ${allocInfo.isAllocatedToOther ? "text-zinc-600" : "text-zinc-900"}`}>
+                                        {ass.subjectTitle}
+                                      </h4>
+                                    </div>
+
+                                    {/* Row 3: Meta Strip (Setter & Session Info filling the card) */}
+                                    <div className="pl-6.5 flex items-center justify-between text-[11px] text-zinc-500 font-medium pt-1 border-t border-zinc-100 gap-2">
+                                      <div className="flex items-center gap-1.5 truncate min-w-0 flex-1">
+                                        <span className="text-zinc-400 shrink-0">Setter:</span>
+                                        <strong className="text-zinc-800 font-bold truncate">
+                                          {ass.setterName || "External Setter"}
+                                        </strong>
+                                        {ass.setterCollege && (
+                                          <span className="text-zinc-400 truncate">({ass.setterCollege})</span>
+                                        )}
+                                      </div>
+                                      <span className="shrink-0 text-zinc-400 font-medium">
+                                        {ass.examSession || "Nov./Dec. 2026"}
+                                      </span>
+                                    </div>
+
+                                    {/* Row 4: Allocated Info Strip if Allocated to Another Member */}
+                                    {allocInfo.isAllocatedToOther && (
+                                      <div className="pl-6.5 mt-0.5 flex items-center gap-2 text-[11px] font-bold text-amber-900 bg-amber-50/90 border border-amber-200/90 rounded-xl px-3 py-2">
+                                        <UserCheck className="h-4 w-4 text-amber-700 shrink-0" />
+                                        <span>
+                                          Already allocated to Scrutiny Member: <strong className="font-black text-amber-950 underline decoration-amber-400">{allocInfo.memberName}</strong>{allocInfo.memberAffiliation ? ` (${allocInfo.memberAffiliation})` : ""}. Cannot re-allocate to this member.
+                                        </span>
+                                      </div>
+                                    )}
+
+                                    {/* Row 5: Set Allocation Selector if Course has 2 Sets */}
+                                    {hasTwoSets && isSelected && !allocInfo.isAllocatedToOther && (
+                                      <div
+                                        className="mt-1.5 pt-2 border-t border-indigo-200/80 bg-indigo-50/50 p-2.5 rounded-xl border border-indigo-200/60"
+                                        onClick={(e) => e.stopPropagation()}
+                                      >
+                                        <div className="flex items-center justify-between mb-1.5">
+                                          <span className="text-[11px] font-black uppercase tracking-wider text-[#120c7a] flex items-center gap-1.5">
+                                            <Split className="h-3.5 w-3.5 text-indigo-700" />
+                                            <span>Scrutiny Allocation Scope:</span>
+                                          </span>
+                                          <span className="text-[10px] font-bold text-indigo-900 bg-white px-2 py-0.5 rounded-md border border-indigo-100">
+                                            {currentChosenSet === "both" ? "Both Sets (A & B)" : currentChosenSet === "setA" ? "Set A Only" : "Set B Only"}
+                                          </span>
+                                        </div>
+                                        <div className="grid grid-cols-3 gap-1.5 w-full bg-white p-1 rounded-lg border border-indigo-200 shadow-2xs">
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSelectSetForQp(ass.id, "both")}
+                                            className={`w-full py-1.5 px-1 rounded-md text-[11px] font-black transition-all cursor-pointer text-center truncate ${
+                                              currentChosenSet === "both"
+                                                ? "bg-[#120c7a] text-white shadow-xs"
+                                                : "text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100"
+                                            }`}
+                                            title="Allocate Both Sets (A & B)"
+                                          >
+                                            Both Sets (A &amp; B)
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSelectSetForQp(ass.id, "setA")}
+                                            className={`w-full py-1.5 px-1 rounded-md text-[11px] font-black transition-all cursor-pointer text-center truncate ${
+                                              currentChosenSet === "setA"
+                                                ? "bg-[#120c7a] text-white shadow-xs"
+                                                : "text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100"
+                                            }`}
+                                            title="Allocate Set A Only"
+                                          >
+                                            Set A Only
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSelectSetForQp(ass.id, "setB")}
+                                            className={`w-full py-1.5 px-1 rounded-md text-[11px] font-black transition-all cursor-pointer text-center truncate ${
+                                              currentChosenSet === "setB"
+                                                ? "bg-[#120c7a] text-white shadow-xs"
+                                                : "text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100"
+                                            }`}
+                                            title="Allocate Set B Only"
+                                          >
+                                            Set B Only
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </>
+                      );
+                    })()}
 
                     <p className="text-[11px] text-zinc-500 font-medium italic">
                       Tip: You can select up to 10 question papers. The member will inspect each paper individually and submit respective scrutiny reports.
@@ -5003,6 +6052,224 @@ Contact: 94884 93434`}
             }}
           />
         )}
+
+        {/* ========================================================================= */}
+        {/* MODAL: VIEW SIGNED FORM OF ACCEPTANCE & APPOINTMENT ORDER DOSSIER */}
+        {/* ========================================================================= */}
+        {selectedScrutinyDossierMember && (
+          <ScrutinyAcceptanceModal
+            member={selectedScrutinyDossierMember}
+            isOpen={Boolean(selectedScrutinyDossierMember)}
+            onClose={() => setSelectedScrutinyDossierMember(null)}
+            examSession={selectedExamSession}
+            coeSignatureUrl={activeCoeSignature || currentUserProfile?.signatureUrl || selectedScrutinyDossierMember.coeSignatureUrl}
+            allocatedAssignments={assignments.filter((a) => selectedScrutinyDossierMember?.allocatedQpIds?.includes(a.id))}
+          />
+        )}
+
+        {/* ========================================================================= */}
+        {/* MODAL: VIEW & PRINT REMUNERATION CLAIM FORM */}
+        {/* ========================================================================= */}
+        {selectedClaimMember && (() => {
+          const liveMember = scrutinyMembers.find((m) => m.id === selectedClaimMember.id) || selectedClaimMember;
+          const memberReportsMap = {};
+          scrutinyReports.forEach((r) => {
+            if (r.assignmentId && (r.memberId === liveMember.id || !r.memberId)) {
+              memberReportsMap[r.assignmentId] = r;
+            }
+          });
+
+          return (
+            <ScrutinyRemunerationClaimModal
+              member={liveMember}
+              isOpen={Boolean(selectedClaimMember)}
+              onClose={() => setSelectedClaimMember(null)}
+              examSession={selectedExamSession}
+              isCoeView={true}
+              initialStep="dossier"
+              scrutinyReportsMap={memberReportsMap}
+              allocatedAssignments={(liveMember.allocatedQpIds || liveMember.allocatedPaperIds || [])
+                .map((id) => assignments.find((a) => a.id === id))
+                .filter(Boolean)}
+              onKmSaved={(updatedMember) => {
+                setSelectedClaimMember(updatedMember);
+                setScrutinyMembers((prev) =>
+                  prev.map((m) => (m.id === updatedMember.id ? { ...m, ...updatedMember } : m))
+                );
+              }}
+            />
+          );
+        })()}
+
+        {/* ========================================================================= */}
+        {/* MODAL: MASTER SCRUTINY BOARD ATTENDANCE, COURSE ALLOCATION & CLAIM AUDIT REPORT */}
+        {/* ========================================================================= */}
+        <ScrutinyMasterReportModal
+          isOpen={isScrutinyMasterReportModalOpen}
+          onClose={() => setIsScrutinyMasterReportModalOpen(false)}
+          members={scrutinyMembers}
+          assignments={assignments}
+          scrutinyReports={scrutinyReports}
+          examSession={selectedExamSession || "Nov./Dec. 2026"}
+        />
+
+        {/* ========================================================================= */}
+        {/* MODAL: EXTERNAL QUESTION PAPER SETTER REMUNERATION CLAIM REPORT */}
+        {/* ========================================================================= */}
+        <SetterClaimReportModal
+          isOpen={isSetterClaimReportModalOpen}
+          onClose={() => setIsSetterClaimReportModalOpen(false)}
+          assignments={filteredAssignments}
+          examSession={selectedExamSession || "Nov./Dec. 2026"}
+        />
+
+        <SetterClaimBillModal
+          assignment={selectedSetterClaimAssignment}
+          isOpen={Boolean(selectedSetterClaimAssignment)}
+          onClose={() => setSelectedSetterClaimAssignment(null)}
+          examSession={selectedExamSession || "Nov./Dec. 2026"}
+        />
+
+        {/* ========================================================================= */}
+        {/* MODAL: PREVIEW & SEND OFFICIAL SCRUTINY COMMITTEE EMAIL INVITATION */}
+        {/* ========================================================================= */}
+        {selectedScrutinyEmailMember && (() => {
+          const member = selectedScrutinyEmailMember;
+          const session = selectedExamSession || "Nov./Dec. 2026";
+          const link = `${window.location.origin}/coe-scrutiny-workbench?memberId=${member.id}`;
+          const subject = `End Semester Examinations ${session} – Appointment of Question Paper Scrutiny Committee Member – Reg.`;
+
+          const memberAllocatedAssignments = assignments.filter((a) =>
+            member.allocatedQpIds?.includes(a.id)
+          );
+
+          const allocatedListText = memberAllocatedAssignments.length > 0
+            ? memberAllocatedAssignments.map((a) => {
+                const setChoice = member.allocatedQpSets?.[a.id] || "setA";
+                const setLabel = setChoice === "both" ? "Set A & B" : setChoice === "setA" ? "Set A" : "Set B";
+                return `• ${a.subjectCode} - ${a.subjectTitle} (${setLabel})`;
+              }).join("\n")
+            : "• Allocated question papers will be accessible directly upon portal login.";
+
+          const fullBody = `Dear Prof. ${member.name || "Faculty"},\n\nGreetings from the Office of the Controller of Examinations, C.K. College of Engineering & Technology (Autonomous), Cuddalore!\n\nSub: End Semester Examinations ${session} – Appointment as External Expert for Question Paper Scrutiny Board – Reg.\n\nI am pleased to inform you that you have been nominated as an External Expert Member of the Question Paper Scrutiny Committee for the Autonomous End Semester Examinations (${session}).\n\nALLOCATED QUESTION PAPERS FOR SCRUTINY:\n${allocatedListText}\n\nYOUR SCRUTINY COMMITTEE PORTAL ACCESS CREDENTIALS:\n• Scrutiny Portal Link: ${link}\n• Registered Email ID: ${member.email || ""}\n• Confidential Password: ${member.password || ""}\n\nINSTRUCTIONS FOR SCRUTINY:\n1. Please log in to the QP Scrutiny Portal using the link and credentials provided above.\n2. Review your official Appointment Order and submit your digital Form of Acceptance.\n3. Conduct confidential question-by-question inspection for syllabus alignment, Bloom's cognitive taxonomy level, and typographical accuracy.\n4. Complete the 11-point Scrutiny Verification Checklist and digitally submit your confidential report to the Controller of Examinations.\n\nNote: All examination materials and portal credentials must be treated with utmost confidentiality.\n\nWith kind regards,\n\n${activeSignatoryName || "Dr. N. Kamalakannan"}\n${activeSignatoryTitle || "Controller of Examinations"}\nC.K. College of Engineering & Technology (Autonomous)\nCuddalore – 607 003, Tamil Nadu, India.`;
+
+          const mailtoUrl = `mailto:${encodeURIComponent(member.email || "")}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(fullBody)}`;
+          const gmailUrl = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(member.email || "")}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(fullBody)}`;
+
+          return (
+            <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+              <div className="bg-white border border-zinc-200 rounded-2xl sm:rounded-3xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+                {/* Header */}
+                <div className="p-4 sm:p-5 border-b border-zinc-100 flex items-center justify-between bg-zinc-50 rounded-t-2xl sm:rounded-t-3xl">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center shadow-xs">
+                      <Mail className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-extrabold text-[#120c7a] text-base leading-tight">
+                        Official Scrutiny Email Invitation Preview
+                      </h3>
+                      <p className="text-xs text-zinc-500 font-medium">
+                        Review the formal letter and credentials before dispatching to the scrutiny member
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedScrutinyEmailMember(null)}
+                    className="p-2 rounded-xl text-zinc-400 hover:text-zinc-700 hover:bg-zinc-200/60 transition-colors cursor-pointer"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+
+                {/* Email Meta Card */}
+                <div className="px-5 py-3.5 bg-blue-50/50 border-b border-blue-100/70 text-xs flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-zinc-500 w-16">To:</span>
+                      <span className="font-extrabold text-zinc-900">{member.name}</span>
+                      <span className="text-zinc-500">&lt;{member.email}&gt;</span>
+                    </div>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">
+                      {member.memberDepartment || member.department || "Academician"}
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <span className="font-bold text-zinc-500 w-16 shrink-0">Subject:</span>
+                    <span className="font-bold text-blue-900 leading-snug">{subject}</span>
+                  </div>
+                </div>
+
+                {/* Email Content Body */}
+                <div className="p-4 sm:p-5 overflow-y-auto flex-1 bg-zinc-50/40">
+                  <div className="bg-white border border-zinc-200 rounded-xl p-4 sm:p-5 shadow-xs font-sans text-xs leading-relaxed text-zinc-800 whitespace-pre-wrap select-text">
+                    {fullBody}
+                  </div>
+                </div>
+
+                {/* Footer Controls */}
+                <div className="p-4 sm:p-5 border-t border-zinc-200 bg-white flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <div className="text-xs text-zinc-500 font-medium text-center sm:text-left">
+                    Review completed? Select an action below:
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 w-full sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(`Subject: ${subject}\n\n${fullBody}`);
+                        setScrutinyEmailCopied(true);
+                        setTimeout(() => setScrutinyEmailCopied(false), 2500);
+                      }}
+                      className="flex-1 sm:flex-none px-3.5 py-2.5 rounded-xl border border-zinc-300 hover:bg-zinc-100 text-zinc-800 text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                    >
+                      {scrutinyEmailCopied ? (
+                        <>
+                          <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                          <span className="text-emerald-700">Copied to Clipboard!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-4 w-4 text-zinc-600" />
+                          <span>Copy Draft</span>
+                        </>
+                      )}
+                    </button>
+
+                    <a
+                      href={mailtoUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                    >
+                      <Mail className="h-4 w-4" />
+                      <span>Send via Default Mail</span>
+                    </a>
+
+                    <a
+                      href={gmailUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                    >
+                      <ExternalLink className="h-4 w-4" />
+                      <span>Open in Gmail Web</span>
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedScrutinyEmailMember(null)}
+                      className="px-3.5 py-2.5 rounded-xl bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-xs font-bold transition-all cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Review Submitted Paper Modal */}
         {selectedReviewAssignment && (
@@ -5309,7 +6576,7 @@ Contact: 94884 93434`}
                                                 <span className="font-bold font-sans text-xs w-6 shrink-0">{sub.label || getRomanLabel(sIdx)}</span>
                                                 <div
                                                   className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif flex-1"
-                                                  dangerouslySetInnerHTML={{ __html: sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)` }}
+                                                  dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)`) }}
                                                 />
                                               </div>
                                               <span className="font-sans font-bold text-xs text-zinc-900 shrink-0 ml-2">
@@ -5321,7 +6588,7 @@ Contact: 94884 93434`}
                                       ) : (
                                         <div
                                           className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif"
-                                          dangerouslySetInnerHTML={{ __html: q.text || q.questionText || "(Question text pending)" }}
+                                          dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.text || q.questionText || "(Question text pending)") }}
                                         />
                                       )}
                                     </td>
@@ -5354,7 +6621,7 @@ Contact: 94884 93434`}
                                                 <span className="font-bold font-sans text-xs w-6 shrink-0">{sub.label || getRomanLabel(sIdx)}</span>
                                                 <div
                                                   className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif flex-1"
-                                                  dangerouslySetInnerHTML={{ __html: sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)` }}
+                                                  dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)`) }}
                                                 />
                                               </div>
                                               <span className="font-sans font-bold text-xs text-zinc-900 shrink-0 ml-2">
@@ -5366,7 +6633,7 @@ Contact: 94884 93434`}
                                       ) : (
                                         <div
                                           className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif"
-                                          dangerouslySetInnerHTML={{ __html: q.text || q.questionText || "(Question text pending)" }}
+                                          dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.text || q.questionText || "(Question text pending)") }}
                                         />
                                       )}
                                     </td>
@@ -5406,7 +6673,7 @@ Contact: 94884 93434`}
                                                 <span className="font-bold font-sans text-xs w-6 shrink-0">{sub.label || getRomanLabel(sIdx)}</span>
                                                 <div
                                                   className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif flex-1"
-                                                  dangerouslySetInnerHTML={{ __html: sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)` }}
+                                                  dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)`) }}
                                                 />
                                               </div>
                                               <span className="font-sans font-bold text-xs text-zinc-900 shrink-0 ml-2">
@@ -5418,7 +6685,7 @@ Contact: 94884 93434`}
                                       ) : (
                                         <div
                                           className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif"
-                                          dangerouslySetInnerHTML={{ __html: q.optionB || "(Option b text pending)" }}
+                                          dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.optionB || "(Option b text pending)") }}
                                         />
                                       )}
                                     </td>
@@ -5464,12 +6731,34 @@ Contact: 94884 93434`}
                 )}
               </div>
 
-              <div className="p-4 border-t border-zinc-100 bg-zinc-50 rounded-b-3xl flex justify-end">
+              <div className="p-4 border-t border-zinc-100 bg-zinc-50 rounded-b-3xl flex items-center justify-between">
                 <button
+                  type="button"
                   onClick={() => setSelectedReviewAssignment(null)}
-                  className="px-5 py-2.5 rounded-xl bg-[#120c7a] hover:bg-[#0e0a60] text-white font-extrabold text-xs cursor-pointer shadow-sm"
+                  className="px-4 py-2.5 rounded-xl bg-zinc-200 hover:bg-zinc-300 text-zinc-700 font-bold text-xs cursor-pointer transition-all"
                 >
-                  Move to Scrutiny
+                  Close
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isMovingToTestLock}
+                  onClick={() => handleMoveToTestLock(selectedReviewAssignment)}
+                  className="px-5 py-2.5 rounded-xl bg-[#120c7a] hover:bg-[#0e0a60] text-white font-extrabold text-xs cursor-pointer shadow-sm flex items-center gap-2 transition-all disabled:opacity-60"
+                  title="Lock question paper for test printing and navigate to QP Desk"
+                >
+                  {isMovingToTestLock ? (
+                    <>
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-300" />
+                      <span>Locking & Moving...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="h-3.5 w-3.5 text-amber-300" />
+                      <span>Move to Test Lock</span>
+                      <ArrowRight className="h-3.5 w-3.5 text-blue-200" />
+                    </>
+                  )}
                 </button>
               </div>
             </div>
@@ -5825,6 +7114,758 @@ Contact: 94884 93434`}
             onClose={() => setPreviewOrderAssignment(null)}
           />
         )}
+
+        {/* ========================================================================= */}
+        {/* MODAL: COMMON SUBJECT QUESTION PAPER PARAMETERS PROMPT                    */}
+        {/* ========================================================================= */}
+        {commonSubjectPromptAss && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl w-full max-w-lg shadow-2xl border border-zinc-200 overflow-hidden font-sans animate-in fade-in-50 zoom-in-95 duration-200">
+              {/* Header */}
+              <div className="px-6 py-4 bg-gradient-to-r from-[#120c7a] via-[#1a129e] to-[#2b1fb0] text-white flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-white/10 border border-white/20 flex items-center justify-center text-amber-300">
+                    <Sparkles className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-wider text-amber-300 bg-amber-400/20 px-2 py-0.5 rounded">
+                      Common Subject Parameters
+                    </span>
+                    <h3 className="font-extrabold text-sm text-white mt-0.5">
+                      Configure Test Print &amp; DOCX Details
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCommonSubjectPromptAss(null)}
+                  className="p-1 rounded-lg text-white/70 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              {/* Body Form */}
+              <div className="p-6 space-y-4">
+                <div className="p-3.5 bg-blue-50 border border-blue-200/80 rounded-2xl text-xs space-y-1">
+                  <div className="font-extrabold text-[#120c7a]">
+                    {commonSubjectPromptAss.subjectCode} - {commonSubjectPromptAss.subjectTitle || commonSubjectPromptAss.subjectName}
+                  </div>
+                  <p className="text-zinc-600">
+                    This subject is common across departments ({commonSubjectPromptAss.department || "Multiple Branches"}). Enter the Offering Department and Question Paper Code to place on the official Word (.docx) question paper.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-black text-zinc-800 flex items-center gap-1">
+                    <span>Enter Offering Department</span>
+                    <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={promptOfferingDept}
+                    onChange={(e) => setPromptOfferingDept(e.target.value)}
+                    placeholder="e.g. Science and Humanities / Mechanical Engineering"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-300 bg-white text-xs font-bold text-zinc-900 focus:outline-none focus:ring-2 focus:ring-[#120c7a] shadow-2xs"
+                    autoFocus
+                  />
+                  <p className="text-[11px] text-zinc-500">
+                    This offering department will be printed in bold above the course name on the question paper.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-black text-zinc-800 flex items-center gap-1">
+                    <span>Enter Question Paper Code</span>
+                    <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={promptQpCode}
+                    onChange={(e) => setPromptQpCode(e.target.value)}
+                    placeholder="e.g. GE3791 / 21GE301"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-300 bg-white text-xs font-mono font-bold text-zinc-900 focus:outline-none focus:ring-2 focus:ring-[#120c7a] shadow-2xs"
+                  />
+                  <p className="text-[11px] text-zinc-500">
+                    This code will be printed inside the official "Question Paper Code" header box.
+                  </p>
+                </div>
+              </div>
+
+              {/* Footer */}
+              <div className="px-6 py-3.5 bg-zinc-50 border-t border-zinc-200 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setCommonSubjectPromptAss(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-zinc-600 hover:bg-zinc-200/80 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmCommonSubjectPrompt}
+                  className="px-5 py-2 rounded-xl text-xs font-extrabold bg-[#120c7a] hover:bg-[#1a129e] text-white shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <Printer className="h-3.5 w-3.5 text-amber-300" />
+                  <span>Proceed to Test Print</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* MODAL: TEST PRINT QUESTION PAPER (OFFICIAL AUTONOMOUS FORMAT & DOCX)      */}
+        {/* ========================================================================= */}
+        {selectedTestPrintAssignment && (() => {
+          const ass = selectedTestPrintAssignment;
+          const hasTwoSets = Boolean(
+            ass.submittedPaperB ||
+            ass.numSets === 2 ||
+            scrutinyReports.some((r) => r.assignmentId === ass.id && r.setB?.length > 0)
+          );
+          const targetPaper = (testPrintActiveSet === "setB" && ass.submittedPaperB)
+            ? ass.submittedPaperB
+            : (ass.submittedPaperA || ass.submittedPaper);
+          const sections = targetPaper?.sections || [];
+          const partA = sections.find((s) => s.name?.toUpperCase().includes("A") || s.id?.includes("A")) || sections[0];
+          const partB = sections.find((s) => s.name?.toUpperCase().includes("B") || s.id?.includes("B")) || sections[1];
+
+          return (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
+              <style>{`
+                @media print {
+                  @page {
+                    size: A4 portrait;
+                    margin: 15mm 15mm 15mm 15mm;
+                  }
+                  html, body {
+                    background: #fff !important;
+                    color: #000 !important;
+                    margin: 0 !important;
+                    padding: 0 !important;
+                  }
+                  body * {
+                    visibility: hidden !important;
+                  }
+                  #printable-test-paper, #printable-test-paper * {
+                    visibility: visible !important;
+                    font-family: 'Times New Roman', Times, serif !important;
+                  }
+                  #printable-test-paper table,
+                  #printable-test-paper th,
+                  #printable-test-paper td,
+                  #printable-test-paper p,
+                  #printable-test-paper div,
+                  #printable-test-paper span:not(.mjx-char):not(.mjx-box):not(sub):not(sup) {
+                    font-size: 12px !important;
+                  }
+                  #printable-test-paper table td,
+                  #printable-test-paper table th {
+                    vertical-align: middle !important;
+                  }
+                  #printable-test-paper .college-header-lines,
+                  #printable-test-paper .college-header-lines * {
+                    line-height: 1.15 !important;
+                  }
+                  #printable-test-paper {
+                    position: absolute !important;
+                    left: 0 !important;
+                    top: 0 !important;
+                    width: 100% !important;
+                    max-width: 100% !important;
+                    margin: 0 !important;
+                    padding: 0 !important;
+                    box-shadow: none !important;
+                    border: none !important;
+                    font-size: 12px !important;
+                  }
+                  tr {
+                    page-break-inside: avoid !important;
+                    break-inside: avoid !important;
+                  }
+                }
+              `}</style>
+
+              <div className="bg-white rounded-3xl w-full max-w-5xl max-h-[94vh] flex flex-col shadow-2xl border border-zinc-200 overflow-hidden font-sans">
+                {/* Modal Top Control Bar */}
+                <div className="px-5 py-3.5 bg-gradient-to-r from-[#120c7a] via-[#1a129e] to-[#2b1fb0] text-white flex flex-wrap items-center justify-between gap-3 shrink-0 shadow-sm">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-white/10 border border-white/20 flex items-center justify-center shadow-inner shrink-0">
+                      <Printer className="h-4 w-4 text-amber-300" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-black text-xs text-amber-300">
+                          {ass.subjectCode}
+                        </span>
+                        <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-white/10 text-blue-100">
+                          Test Print Preview
+                        </span>
+                      </div>
+                      <h3 className="font-extrabold text-sm text-white truncate max-w-sm sm:max-w-md">
+                        {ass.subjectTitle || ass.subjectName}
+                      </h3>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {/* Set A / Set B Switcher */}
+                    {hasTwoSets && (
+                      <div className="flex items-center bg-black/20 p-1 rounded-xl border border-white/15">
+                        <button
+                          type="button"
+                          onClick={() => setTestPrintActiveSet("setA")}
+                          className={`px-3 py-1 rounded-lg text-xs font-black transition-all cursor-pointer ${
+                            testPrintActiveSet === "setA"
+                              ? "bg-white text-[#120c7a] shadow-xs"
+                              : "text-blue-100 hover:text-white"
+                          }`}
+                        >
+                          Set A (Main)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTestPrintActiveSet("setB")}
+                          className={`px-3 py-1 rounded-lg text-xs font-black transition-all cursor-pointer ${
+                            testPrintActiveSet === "setB"
+                              ? "bg-white text-[#120c7a] shadow-xs"
+                              : "text-blue-100 hover:text-white"
+                          }`}
+                        >
+                          Set B (Alt)
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Download Word (.docx) Button */}
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadTestPrintDocx(ass, testPrintActiveSet)}
+                      disabled={isGeneratingDocx}
+                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-extrabold text-xs flex items-center gap-2 shadow-md transition-all cursor-pointer disabled:opacity-50"
+                      title="Download formatted DOCX using Official Autonomous Word Template"
+                    >
+                      <FileDown className="h-4 w-4 text-white" />
+                      <span>{isGeneratingDocx ? "Generating Word Document..." : "Download Word (.docx)"}</span>
+                    </button>
+
+                    {/* Close */}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTestPrintAssignment(null)}
+                      className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-all cursor-pointer ml-1"
+                      title="Close Preview"
+                    >
+                      <XCircle className="h-5 w-5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick Configuration Bar: QP Code & Offering Department */}
+                <div className="bg-slate-100 border-b border-slate-300 px-6 py-2.5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
+                    <Sparkles className="h-4 w-4 text-[#120c7a]" />
+                    <span>Autonomous Question Paper Parameters:</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs font-extrabold text-slate-700">QP Code:</label>
+                      <input
+                        type="text"
+                        value={testPrintQpCode}
+                        onChange={(e) => setTestPrintQpCode(e.target.value)}
+                        placeholder={ass.subjectCode || "e.g. GE3451"}
+                        className="px-3 py-1 rounded-lg border border-slate-300 bg-white text-xs font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#120c7a] w-36 shadow-2xs"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs font-extrabold text-slate-700">Offering Department:</label>
+                      <input
+                        type="text"
+                        value={testPrintOfferingDept}
+                        onChange={(e) => setTestPrintOfferingDept(e.target.value)}
+                        placeholder="e.g. Civil Engineering"
+                        className="px-3 py-1 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#120c7a] w-60 shadow-2xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Printable Paper Canvas Container */}
+                <div className="p-4 sm:p-8 overflow-y-auto bg-zinc-200/60 flex-1">
+                  {!targetPaper ? (
+                    <div className="p-12 text-center bg-white rounded-2xl border border-zinc-200 max-w-2xl mx-auto">
+                      <AlertCircle className="h-10 w-10 text-amber-500 mx-auto mb-3" />
+                      <h4 className="text-base font-bold text-zinc-800">No Paper Data Available</h4>
+                      <p className="text-xs text-zinc-500 mt-1">The question paper content could not be found for {testPrintActiveSet}.</p>
+                    </div>
+                  ) : (
+                    <div
+                      id="printable-test-paper"
+                      style={{ fontFamily: "'Times New Roman', Times, serif", fontSize: "12px" }}
+                      className="bg-white text-black p-8 sm:p-14 max-w-[850px] mx-auto shadow-xl border border-zinc-300 text-zinc-950 text-[12px] leading-normal"
+                    >
+                      {/* Top Right Reg No Grid Boxes matching Image 1 */}
+                      <div className="flex justify-end items-center gap-2 mb-2 mr-0.5" style={{ fontFamily: "'Times New Roman', Times, serif" }}>
+                        <span className="font-bold text-[12px]">Reg. No:</span>
+                        <table className="border-collapse p-0 m-0" style={{ borderCollapse: 'collapse', border: '1px solid black' }}>
+                          <tbody>
+                            <tr>
+                              {[...Array(11)].map((_, i) => (
+                                <td
+                                  key={i}
+                                  className="w-[18px] h-[20px] min-w-[18px] max-w-[18px] border border-black p-0 m-0 text-center"
+                                  style={{ width: '18px', height: '20px', minWidth: '18px', border: '1px solid black', padding: 0 }}
+                                />
+                              ))}
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {/* Centered Question Paper Code Box matching Image 1 */}
+                      <div className="text-center my-2">
+                        <div
+                          className="inline-block border border-black px-6 py-0.5 font-bold text-[12px] tracking-wide"
+                          style={{ fontFamily: "'Times New Roman', Times, serif" }}
+                        >
+                          Question Paper Code: {testPrintQpCode || ass.subjectCode}
+                        </div>
+                      </div>
+
+                      {/* Centered College Institutional Header matching Image 1 */}
+                      <div className="text-center space-y-0.5 my-3 text-[12px] leading-snug" style={{ fontFamily: "'Times New Roman', Times, serif" }}>
+                        <div style={{ lineHeight: '1.15' }} className="space-y-0 college-header-lines mb-1">
+                          <div className="font-bold text-[12px]" style={{ lineHeight: '1.15' }}>
+                            C.K. College of Engineering &amp; Technology, Cuddalore – 607 003.
+                          </div>
+                          <p className="italic text-[11px]" style={{ lineHeight: '1.15' }}>
+                            (An Autonomous Institution, Affiliated to Anna University, Chennai)
+                          </p>
+                          <p className="text-[12px]" style={{ lineHeight: '1.15' }}>
+                            B.E. / B.Tech. End Semester Theory Examinations, {ass.examSession || selectedExamSession || "Nov./Dec. 2026"}.
+                          </p>
+                        </div>
+                        <p className="font-bold text-[12px]">
+                          {formatSemesterDisplay(ass.semester)}
+                        </p>
+                        <p className="font-bold text-[12px]">
+                          {testPrintOfferingDept || (resolveOfferingDepartment(ass) || (isCommonSubject(ass) ? "Offering Department Required" : ass.department))}
+                        </p>
+                        <p className="font-bold text-[12px] uppercase tracking-wide">
+                          {(testPrintQpCode || ass.subjectCode)}- {String(ass.subjectTitle || ass.subjectName || "").toUpperCase()}
+                        </p>
+                        <p className="text-[12px]">
+                          {resolveCommonToText(ass)}
+                        </p>
+                        <p className="font-normal text-[12px]">
+                          (Regulation {ass.regulation ? String(ass.regulation).replace(/[^\d]/g, '') : "2021"})
+                        </p>
+                      </div>
+
+                      {/* Permitted Materials Notice (if any) */}
+                      {(() => {
+                        const mat = targetPaper.permittedMaterials || ass.permittedMaterials;
+                        const matNotice = formatPermittedMaterialsNotice(mat);
+                        if (!matNotice) return null;
+                        return (
+                          <div className="my-2 py-1 px-3 border border-black text-center text-[12px] font-bold font-serif text-black">
+                            {matNotice}
+                          </div>
+                        );
+                      })()}
+
+                      {/* 3-Column Banner Row matching Image 1 */}
+                      <div
+                        className="flex justify-between items-center text-[12px] font-bold my-4 pt-1 border-t-0"
+                        style={{ fontFamily: "'Times New Roman', Times, serif" }}
+                      >
+                        <div className="w-1/3 text-left">Time: {targetPaper.duration || "3 Hours"}</div>
+                        <div className="w-1/3 text-center">Answer ALL Questions</div>
+                        <div className="w-1/3 text-right">Maximum Marks: {targetPaper.maxMarks || 100}</div>
+                      </div>
+
+                      {/* PART – A Section matching Image 1 (or Engineering Graphics 5x20 Either-OR) */}
+                      {partA && (() => {
+                        const partAQs = partA.questions || [];
+                        const isSinglePartEitherOr = !partB && partAQs.some((q) => q.optionB !== undefined || q.type === "either_or");
+                        const qCount = partAQs.length || (isSinglePartEitherOr ? 5 : 10);
+                        const qMarks = Number(partAQs[0]?.marks) || (isSinglePartEitherOr ? 20 : 2);
+                        const partAHeading = isSinglePartEitherOr
+                          ? `PART – A  (${qCount} × ${qMarks} = ${qCount * qMarks} Marks)`
+                          : "PART – A (10 × 2 = 20 Marks)";
+
+                        return (
+                        <div className="mb-6">
+                          <div className="text-center font-bold text-[12px] mt-4 mb-3" style={{ fontFamily: "'Times New Roman', Times, serif" }}>
+                            {partAHeading}
+                          </div>
+
+                          <table className="w-full text-[12px] border-collapse" style={{ fontFamily: "'Times New Roman', Times, serif" }}>
+                            <thead>
+                              <tr className="font-bold text-center align-middle">
+                                <th className="w-12 pb-2.5 font-bold text-center text-[12px] align-middle">Q.No</th>
+                                <th className="pb-2.5 font-bold text-center px-4 text-[12px] align-middle">Question</th>
+                                <th className="w-14 pb-2.5 font-bold text-center text-[12px] align-middle">Marks</th>
+                                <th className="w-12 pb-2.5 font-bold text-center text-[12px] align-middle">KL</th>
+                                <th className="w-12 pb-2.5 font-bold text-center text-[12px] align-middle">CO</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {partAQs.map((q, idx) => {
+                                const defaultCoA = isSinglePartEitherOr
+                                  ? (idx === 0 ? "CO1" : idx === 1 ? "CO2" : idx === 2 ? "CO3" : idx === 3 ? "CO4" : "CO5")
+                                  : (idx < 2 ? "CO1" : idx < 4 ? "CO2" : idx < 6 ? "CO3" : idx < 8 ? "CO4" : "CO5");
+                                const qNoNum = q.qNo || (idx + 1);
+                                const isEitherOr = isSinglePartEitherOr && (q.optionB !== undefined || q.type === "either_or");
+
+                                if (!isEitherOr) {
+                                  return (
+                                    <tr key={idx} className="align-top leading-relaxed text-[12px]">
+                                      <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{qNoNum}.</td>
+                                      <td className="py-1.5 pr-4 text-left align-top select-text text-[12px]">
+                                        <div className="text-[12px]" dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.text || q.questionText || "") }} />
+                                      </td>
+                                      <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{q.marks || qMarks}</td>
+                                      <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{(q.blooms || q.kLevel || (idx % 2 === 0 ? "K1" : "K2")).replace(/^KL/i, "K")}</td>
+                                      <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{q.co || defaultCoA}</td>
+                                    </tr>
+                                  );
+                                }
+
+                                return (
+                                  <Fragment key={idx}>
+                                    <tr className="align-top leading-relaxed text-[12px]">
+                                      <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{qNoNum}(a)</td>
+                                      <td className="py-1.5 pr-4 text-left align-top select-text text-[12px]">
+                                        <div className="text-[12px]" dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.text || q.questionText || "") }} />
+                                      </td>
+                                      <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{q.marks || qMarks}</td>
+                                      <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{(q.blooms || q.kLevel || "K3").replace(/^KL/i, "K")}</td>
+                                      <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{q.co || defaultCoA}</td>
+                                    </tr>
+                                    <tr className="align-middle">
+                                      <td className="py-2 text-center align-middle font-normal text-[12px] select-none" colSpan={5}>(OR)</td>
+                                    </tr>
+                                    <tr className="align-top leading-relaxed text-[12px]">
+                                      <td className="pt-1.5 pb-4 text-center align-top whitespace-nowrap text-[12px]">{qNoNum}(b)</td>
+                                      <td className="pt-1.5 pb-4 pr-4 text-left align-top select-text text-[12px]">
+                                        <div className="text-[12px]" dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.optionB || "") }} />
+                                      </td>
+                                      <td className="pt-1.5 pb-4 text-center align-top whitespace-nowrap text-[12px]">{q.optionBMarks || q.marks || qMarks}</td>
+                                      <td className="pt-1.5 pb-4 text-center align-top whitespace-nowrap text-[12px]">{(q.optionBBlooms || q.blooms || q.kLevel || "K3").replace(/^KL/i, "K")}</td>
+                                      <td className="pt-1.5 pb-4 text-center align-top whitespace-nowrap text-[12px]">{q.optionBCo || q.co || defaultCoA}</td>
+                                    </tr>
+                                  </Fragment>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                        );
+                      })()}
+
+                      {/* PART – B Section matching Image 2 & Image 3 */}
+                      {partB && (
+                        <div className="mb-6">
+                          <div className="text-center font-bold text-[12px] mt-8 mb-3" style={{ fontFamily: "'Times New Roman', Times, serif" }}>
+                            PART – B (5 × 16 = 80 Marks)
+                          </div>
+
+                          <table className="w-full text-[12px] border-collapse" style={{ fontFamily: "'Times New Roman', Times, serif" }}>
+                            <thead>
+                              <tr className="font-bold text-center align-middle">
+                                <th className="w-12 pb-2.5 font-bold text-center text-[12px] align-middle">Q.No</th>
+                                <th className="pb-2.5 font-bold text-center px-4 text-[12px] align-middle">Question</th>
+                                <th className="w-14 pb-2.5 font-bold text-center text-[12px] align-middle">Marks</th>
+                                <th className="w-12 pb-2.5 font-bold text-center text-[12px] align-middle">KL</th>
+                                <th className="w-12 pb-2.5 font-bold text-center text-[12px] align-middle">CO</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(partB.questions || []).map((q, idx) => {
+                                const qNoNum = q.qNo || (idx + 11);
+                                const isEitherOr = q.optionB !== undefined || q.type === "either_or";
+                                const isLastPartBQuestion = idx === (partB.questions || []).length - 1;
+                                const defaultCoB = idx === 0 ? "CO1" : idx === 1 ? "CO2" : idx === 2 ? "CO3" : idx === 3 ? "CO4" : "CO5";
+
+                                if (!isEitherOr) {
+                                  const hasSplit = q.isSplit && q.subParts?.length > 0;
+                                  if (hasSplit) {
+                                    return (
+                                      <Fragment key={idx}>
+                                        {q.subParts.map((sub, sIdx) => {
+                                          const isLastSub = sIdx === q.subParts.length - 1;
+                                          const extraBottomPad = (isLastSub && !isLastPartBQuestion) ? "pt-1 pb-4" : "py-1";
+                                          return (
+                                            <tr key={`single_sub_${sIdx}`} className="align-top leading-relaxed text-[12px]">
+                                              <td className={`text-center align-top whitespace-nowrap text-[12px] ${extraBottomPad}`}>
+                                                {sIdx === 0 ? `${qNoNum}.` : ""}
+                                              </td>
+                                              <td className={`pl-4 pr-4 text-left align-top select-text text-[12px] ${extraBottomPad}`}>
+                                                <div className="flex items-start gap-1 text-[12px]">
+                                                  <span className="shrink-0">({sub.label || ROMAN_NUMERALS[sIdx] || sIdx + 1}).</span>
+                                                  <div className="flex-1 text-[12px]" dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(sub.text || "") }} />
+                                                </div>
+                                              </td>
+                                              <td className={`text-center align-top whitespace-nowrap text-[12px] ${extraBottomPad}`}>
+                                                {sub.marks || Math.round(16 / q.subParts.length)}
+                                              </td>
+                                              <td className={`text-center align-top whitespace-nowrap text-[12px] ${extraBottomPad}`}>
+                                                {(sub.blooms || q.blooms || q.kLevel || "K2").replace(/^KL/i, "K")}
+                                              </td>
+                                              <td className={`text-center align-top whitespace-nowrap text-[12px] ${extraBottomPad}`}>
+                                                {sub.co || q.co || defaultCoB}
+                                              </td>
+                                            </tr>
+                                          );
+                                        })}
+                                      </Fragment>
+                                    );
+                                  }
+
+                                  return (
+                                    <tr key={idx} className="align-top leading-relaxed text-[12px]">
+                                      <td className={`text-center align-top whitespace-nowrap text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>{qNoNum}.</td>
+                                      <td className={`pr-4 text-left align-top select-text text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>
+                                        <div className="text-[12px]" dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.text || q.questionText || "") }} />
+                                      </td>
+                                      <td className={`text-center align-top whitespace-nowrap text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>{q.marks || 16}</td>
+                                      <td className={`text-center align-top whitespace-nowrap text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>{(q.blooms || q.kLevel || "K2").replace(/^KL/i, "K")}</td>
+                                      <td className={`text-center align-top whitespace-nowrap text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>{q.co || defaultCoB}</td>
+                                    </tr>
+                                  );
+                                }
+
+                                const hasSplitA = q.isSplit && q.subParts?.length > 0;
+                                const hasSplitB = q.isSplitOptionB && q.subPartsOptionB?.length > 0;
+
+                                return (
+                                  <Fragment key={idx}>
+                                    {/* Option (a) */}
+                                    {hasSplitA ? (
+                                      q.subParts.map((sub, sIdx) => (
+                                        <tr key={`a_sub_${sIdx}`} className="align-top leading-relaxed text-[12px]">
+                                          <td className="py-1 text-center align-top whitespace-nowrap text-[12px]">
+                                            {sIdx === 0 ? `${qNoNum}(a).` : ""}
+                                          </td>
+                                          <td className="py-1 pl-4 pr-4 text-left align-top select-text text-[12px]">
+                                            <div className="flex items-start gap-1 text-[12px]">
+                                              <span className="shrink-0">({sub.label || ROMAN_NUMERALS[sIdx] || sIdx + 1}).</span>
+                                              <div className="flex-1 text-[12px]" dangerouslySetInnerHTML={{ __html: sub.text || "" }} />
+                                            </div>
+                                          </td>
+                                          <td className="py-1 text-center align-top whitespace-nowrap text-[12px]">
+                                            {sub.marks || Math.round(16 / q.subParts.length)}
+                                          </td>
+                                          <td className="py-1 text-center align-top whitespace-nowrap text-[12px]">
+                                            {(sub.blooms || q.blooms || q.kLevel || "K2").replace(/^KL/i, "K")}
+                                          </td>
+                                          <td className="py-1 text-center align-top whitespace-nowrap text-[12px]">
+                                            {sub.co || q.co || defaultCoB}
+                                          </td>
+                                        </tr>
+                                      ))
+                                    ) : (
+                                      <tr className="align-top leading-relaxed text-[12px]">
+                                        <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{qNoNum}(a).</td>
+                                        <td className="py-1.5 pr-4 text-left align-top select-text text-[12px]">
+                                          <div className="text-[12px]" dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.text || q.questionText || "") }} />
+                                        </td>
+                                        <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{q.marks || 16}</td>
+                                        <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{(q.blooms || q.kLevel || "K2").replace(/^KL/i, "K")}</td>
+                                        <td className="py-1.5 text-center align-top whitespace-nowrap text-[12px]">{q.co || defaultCoB}</td>
+                                      </tr>
+                                    )}
+
+                                    {/* (OR) Row */}
+                                    <tr className="align-middle">
+                                      <td className="py-2.5 text-center align-middle font-normal text-[12px] select-none" colSpan={5}>
+                                        (OR)
+                                      </td>
+                                    </tr>
+
+                                    {/* Option (b) */}
+                                    {hasSplitB ? (
+                                      q.subPartsOptionB.map((sub, sIdx) => {
+                                        const isLastSub = sIdx === q.subPartsOptionB.length - 1;
+                                        const extraBottomPad = (isLastSub && !isLastPartBQuestion) ? "pt-1 pb-4" : "py-1";
+                                        return (
+                                          <tr key={`b_sub_${sIdx}`} className="align-top leading-relaxed text-[12px]">
+                                            <td className={`text-center align-top whitespace-nowrap text-[12px] ${extraBottomPad}`}>
+                                              {sIdx === 0 ? `${qNoNum}(b).` : ""}
+                                            </td>
+                                            <td className={`pl-4 pr-4 text-left align-top select-text text-[12px] ${extraBottomPad}`}>
+                                              <div className="flex items-start gap-1 text-[12px]">
+                                                <span className="shrink-0">({sub.label || ROMAN_NUMERALS[sIdx] || sIdx + 1}).</span>
+                                                <div className="flex-1 text-[12px]" dangerouslySetInnerHTML={{ __html: sub.text || "" }} />
+                                              </div>
+                                            </td>
+                                            <td className={`text-center align-top whitespace-nowrap text-[12px] ${extraBottomPad}`}>
+                                              {sub.marks || Math.round(16 / q.subPartsOptionB.length)}
+                                            </td>
+                                            <td className={`text-center align-top whitespace-nowrap text-[12px] ${extraBottomPad}`}>
+                                              {(sub.blooms || q.optionBBlooms || q.blooms || q.kLevel || "K2").replace(/^KL/i, "K")}
+                                            </td>
+                                            <td className={`text-center align-top whitespace-nowrap text-[12px] ${extraBottomPad}`}>
+                                              {sub.co || q.optionBCo || q.co || defaultCoB}
+                                            </td>
+                                          </tr>
+                                        );
+                                      })
+                                    ) : (
+                                      <tr className="align-top leading-relaxed text-[12px]">
+                                        <td className={`text-center align-top whitespace-nowrap text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>{qNoNum}(b).</td>
+                                        <td className={`pr-4 text-left align-top select-text text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>
+                                          <div className="text-[12px]" dangerouslySetInnerHTML={{ __html: healCorruptedBase64Html(q.optionB || "") }} />
+                                        </td>
+                                        <td className={`text-center align-top whitespace-nowrap text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>{q.optionBMarks || q.marks || 16}</td>
+                                        <td className={`text-center align-top whitespace-nowrap text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>{(q.optionBBlooms || q.blooms || q.kLevel || "K2").replace(/^KL/i, "K")}</td>
+                                        <td className={`text-center align-top whitespace-nowrap text-[12px] ${!isLastPartBQuestion ? "pt-1.5 pb-4" : "py-1.5"}`}>{q.optionBCo || q.co || defaultCoB}</td>
+                                      </tr>
+                                    )}
+                                  </Fragment>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {/* Ending Line indicating question paper end */}
+                      <div className="text-center my-8 text-[13px] tracking-widest select-none font-bold text-zinc-800" style={{ fontFamily: "'Century Schoolbook', 'Times New Roman', Times, serif" }}>
+                        --------------------
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Modal Bottom Footer */}
+                <div className="px-6 py-3 bg-zinc-100 border-t border-zinc-200 flex items-center justify-between text-xs">
+                  <span className="text-zinc-500 font-medium">
+                    Test Print preview renders live from database with MathJax and Autonomous ESE layout.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTestPrintAssignment(null)}
+                    className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-zinc-800 font-bold border border-zinc-300 transition-all cursor-pointer"
+                  >
+                    Close Preview
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* ========================================================================= */}
+        {/* MODAL: FINALISE QUESTION PAPER CONFIRMATION (TYPE 'confirm')               */}
+        {/* ========================================================================= */}
+        {selectedFinalizeAssignment && (() => {
+          const ass = selectedFinalizeAssignment;
+          const isMatch = finalizeConfirmText.trim().toLowerCase() === "confirm";
+
+          return (
+            <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+              <div className="bg-white rounded-3xl w-full max-w-lg shadow-2xl border border-zinc-200 overflow-hidden font-sans animate-in fade-in zoom-in-95 duration-150">
+                {/* Modal Header */}
+                <div className="px-6 py-5 bg-gradient-to-r from-emerald-700 to-teal-800 text-white flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-white/10 border border-white/20 flex items-center justify-center shrink-0">
+                      <Lock className="h-5 w-5 text-amber-300" />
+                    </div>
+                    <div>
+                      <h3 className="font-black text-base">Finalise Master Question Paper</h3>
+                      <p className="text-xs text-emerald-100">Permanent lock for autonomous examination printing</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setSelectedFinalizeAssignment(null); setFinalizeConfirmText(""); }}
+                    className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-all cursor-pointer"
+                  >
+                    <XCircle className="h-5 w-5" />
+                  </button>
+                </div>
+
+                {/* Modal Body */}
+                <div className="p-6 space-y-4">
+                  {/* Warning Notice Banner */}
+                  <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 text-xs space-y-2">
+                    <div className="flex items-center gap-2 font-black text-amber-900">
+                      <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+                      <span>Permanent Lock Action</span>
+                    </div>
+                    <p className="leading-relaxed font-medium">
+                      Finalizing this Question Paper will <strong>permanently lock all question statements, sub-parts, and scrutiny resolutions</strong>. After finalization, <strong>NO further edits can be made</strong> by COE or scrutiny board members.
+                    </p>
+                    <p className="text-[11px] text-amber-800 font-semibold italic">
+                      If you need to make changes, inspect the Test Print first, return to the QP Scrutiny Board, edit questions, and Test Lock again.
+                    </p>
+                  </div>
+
+                  {/* Summary Card */}
+                  <div className="p-4 rounded-2xl bg-zinc-50 border border-zinc-200 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-500 font-semibold">Course Code:</span>
+                      <span className="font-mono font-black text-[#120c7a]">{ass.subjectCode}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-500 font-semibold">Course Title:</span>
+                      <span className="font-bold text-zinc-900 truncate max-w-[250px]">{ass.subjectTitle || ass.subjectName}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-500 font-semibold">Department:</span>
+                      <span className="font-bold text-zinc-800 truncate max-w-[250px]">{ass.department}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-500 font-semibold">Exam Session:</span>
+                      <span className="font-bold text-zinc-800">{ass.examSession || selectedExamSession || "Nov. / Dec. 2026"}</span>
+                    </div>
+                  </div>
+
+                  {/* Confirmation Input Verification */}
+                  <div className="space-y-2 pt-2">
+                    <label className="block text-xs font-bold text-zinc-800">
+                      To confirm permanent finalization, type <strong className="text-rose-600 font-mono text-sm uppercase">confirm</strong> in the box below:
+                    </label>
+                    <input
+                      type="text"
+                      value={finalizeConfirmText}
+                      onChange={(e) => setFinalizeConfirmText(e.target.value)}
+                      placeholder="Type 'confirm' to unlock"
+                      className="w-full px-4 py-2.5 rounded-xl border-2 border-zinc-300 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-400/20 text-sm font-mono font-bold text-zinc-900 bg-white"
+                      autoFocus
+                    />
+                  </div>
+                </div>
+
+                {/* Modal Footer */}
+                <div className="px-6 py-4 bg-zinc-50 border-t border-zinc-200 flex items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => { setSelectedFinalizeAssignment(null); setFinalizeConfirmText(""); }}
+                    disabled={isFinalizing}
+                    className="px-4 py-2.5 rounded-xl border border-zinc-300 text-zinc-700 font-bold text-xs hover:bg-zinc-100 transition-all cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmFinalize(ass)}
+                    disabled={!isMatch || isFinalizing}
+                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center gap-2 shadow-md transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Lock className="h-4 w-4 text-white" />
+                    <span>{isFinalizing ? "Finalizing Paper..." : "Finalise & Lock Question Paper"}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </div>
     </Layout>
   );

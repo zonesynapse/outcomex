@@ -4,8 +4,10 @@ import { onAuthStateChanged } from "firebase/auth";
 import {
   doc,
   getDoc,
+  getDocs,
   collection,
   query,
+  where,
   onSnapshot,
   setDoc,
   serverTimestamp,
@@ -277,8 +279,9 @@ export default function StudentEseFee() {
       const targetExamId = activeExam?.id || eseSettings.selectedExamId || "";
 
       const checkMatch = (data, docId) => {
-        const dReg = String(data.regNo || data.studentRegNo || data.registerNumber || "").trim().toLowerCase();
-        const dUid = String(data.studentUid || data.uid || data.userId || "").trim().toLowerCase();
+        // All possible register/exam number field names (including exam_cell_payments which uses examNumber)
+        const dReg = String(data.regNo || data.studentRegNo || data.registerNumber || data.examNumber || "").trim().toLowerCase();
+        const dUid = String(data.studentUid || data.uid || data.userId || data.studentId || "").trim().toLowerCase();
         const dEmail = String(data.email || data.studentEmail || "").trim().toLowerCase();
         const dId = String(docId || "").toLowerCase();
 
@@ -453,6 +456,87 @@ export default function StudentEseFee() {
       toDate,
     };
   }, [eseSettings, feeDocDetails]);
+
+  // Sweep ALL PENDING exam_cell_payments for this student and verify each with HDFC
+  // This handles the case where the student made multiple payment attempts —
+  // the latest record in Firestore may be PENDING, but an earlier record may be SUCCESS on HDFC.
+  const verifyAllPendingOrders = useCallback(async () => {
+    setVerifyingPay(true);
+    const verifyFn = httpsCallable(functions, "verifyExamCellPayment");
+    const cleanReg = studentReg ? String(studentReg).trim().toLowerCase() : "";
+    const currentUid = currentUser?.uid ? String(currentUser.uid).trim().toLowerCase() : "";
+    const currentEmail = currentUser?.email ? String(currentUser.email).trim().toLowerCase() : "";
+    const successStatuses = ["charged", "success", "paid", "completed", "captured", "settled"];
+
+    try {
+      // Collect all exam_cell_payments docs for this student
+      const snap = await getDocs(collection(db, "exam_cell_payments"));
+      const myOrders = snap.docs.filter((d) => {
+        const data = d.data();
+        const dReg = String(data.regNo || data.studentRegNo || data.registerNumber || data.examNumber || "").trim().toLowerCase();
+        const dUid = String(data.studentUid || data.uid || data.userId || data.studentId || "").trim().toLowerCase();
+        const dEmail = String(data.email || data.studentEmail || "").trim().toLowerCase();
+        const dId = String(d.id).toLowerCase();
+        const st = (data.status || "").toLowerCase();
+        // Skip already-confirmed success records
+        if (st === "success" || st === "paid" || successStatuses.includes(st)) return false;
+        return (
+          (cleanReg && (dReg === cleanReg || dId.endsWith(cleanReg))) ||
+          (currentUid && (dUid === currentUid || dId.includes(currentUid))) ||
+          (currentEmail && dEmail === currentEmail)
+        );
+      });
+
+      let found = false;
+      for (const orderDoc of myOrders) {
+        if (found) break;
+        const oid = orderDoc.id;
+        try {
+          const result = await verifyFn({ orderId: oid, appId: null });
+          const data = result.data || {};
+          const isSuccess =
+            data.success ||
+            data.status === "SUCCESS" ||
+            successStatuses.includes((data.hdfcStatus || "").toLowerCase());
+          if (isSuccess) {
+            found = true;
+            // verifyExamCellPayment server already called fulfillExamCellPaymentSuccess,
+            // which updates ese_fee_registrations + ese_fee_payments.
+            // The onSnapshot listener in recomputeMatch will auto-refresh UI.
+            showToast(`ESE Exam Fee Payment Confirmed! Order: ${oid}. Receipt generated.`, "success");
+          }
+        } catch (e) {
+          console.error("Error verifying order", oid, e);
+        }
+      }
+
+      if (!found) {
+        // Also verify existingReg.orderId as final fallback
+        if (existingReg?.orderId) {
+          try {
+            const result = await verifyFn({ orderId: existingReg.orderId, appId: existingReg.id });
+            const data = result.data || {};
+            const isSuccess =
+              data.success ||
+              data.status === "SUCCESS" ||
+              successStatuses.includes((data.hdfcStatus || "").toLowerCase());
+            if (isSuccess) {
+              found = true;
+              showToast(`ESE Exam Fee Payment Confirmed! Receipt generated.`, "success");
+            }
+          } catch (e) { /* silent */ }
+        }
+        if (!found) {
+          showToast("No confirmed payment found yet. If you paid, please wait a few minutes and try again.", "info");
+        }
+      }
+    } catch (err) {
+      console.error("verifyAllPendingOrders error:", err);
+      showToast("Payment status check completed.", "info");
+    } finally {
+      setVerifyingPay(false);
+    }
+  }, [studentReg, currentUser, existingReg]);
 
   // Payment Verification on Return from Gateway or on Manual Refresh
   const verifyPaymentOnReturn = useCallback(
@@ -709,7 +793,7 @@ export default function StudentEseFee() {
           { content: `Date & Time: ${paidDateStr} ${paidTimeStr}`, styles: { halign: "right", fontStyle: "bold" } },
         ],
         [
-          { content: `Order / Txn ID: ${receiptData.orderId || "-"}`, styles: { fontStyle: "normal" } },
+          { content: `Order / Txn ID: ${String(receiptData.orderId || "-").toUpperCase()}`, styles: { fontStyle: "normal" } },
           { content: `Payment Status: SUCCESS / PAID`, styles: { halign: "right", fontStyle: "bold", textColor: [16, 122, 59] } },
         ],
       ],
@@ -1286,7 +1370,7 @@ export default function StudentEseFee() {
                   {/* Manual Refresh / Verify Status Button */}
                   {existingReg?.orderId && (
                     <button
-                      onClick={() => verifyPaymentOnReturn(existingReg.orderId, existingReg.id, true)}
+                      onClick={() => verifyAllPendingOrders()}
                       disabled={verifyingPay}
                       className="w-full py-2 px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 text-slate-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer min-h-[36px]"
                     >
@@ -1423,8 +1507,8 @@ export default function StudentEseFee() {
                   </div>
                   <div className="text-[10px] text-slate-500">
                     Order / Txn ID:{" "}
-                    <span className="font-mono text-slate-700 font-medium">
-                      {receiptModal.data.orderId || "-"}
+                    <span className="font-mono text-slate-700 font-medium uppercase">
+                      {String(receiptModal.data.orderId || "-").toUpperCase()}
                     </span>
                   </div>
                 </div>

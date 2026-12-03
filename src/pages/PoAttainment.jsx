@@ -509,6 +509,7 @@ export default function PoAttainment() {
                    const mergedStudentMarks = {};
                    const mergedMaxMarks = {};
                    directChildren.forEach(child => {
+                     const childCoMax = child.data.co_max_marks || {};
                      Object.entries(child.data.co_max_marks || {}).forEach(([co, max]) => {
                        const coKey = co.toUpperCase();
                        mergedMaxMarks[coKey] = (mergedMaxMarks[coKey] || 0) + Number(max || 0);
@@ -517,7 +518,10 @@ export default function PoAttainment() {
                        if (!mergedStudentMarks[studentId]) mergedStudentMarks[studentId] = {};
                        Object.entries(marks || {}).forEach(([co, mark]) => {
                          const coKey = co.toUpperCase();
-                         mergedStudentMarks[studentId][coKey] = (mergedStudentMarks[studentId][coKey] || 0) + Number(mark || 0);
+                         const cMax = Number(childCoMax[co] || childCoMax[coKey] || 0);
+                         const numMark = Number(mark || 0);
+                         const clampedMark = (cMax > 0 && numMark > cMax) ? cMax : numMark;
+                         mergedStudentMarks[studentId][coKey] = (mergedStudentMarks[studentId][coKey] || 0) + clampedMark;
                        });
                      });
                    });

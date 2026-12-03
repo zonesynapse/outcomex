@@ -1,32 +1,221 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CKCET-OBE</title>
-    <link href='https://unpkg.com/boxicons@2.1.4/css/boxicons.min.css' rel='stylesheet'>
-    <script>
-      window.MathJax = {
-        tex2jax: {
-          inlineMath: [['$', '$'], ['\\(', '\\)']],
-          displayMath: [['$$', '$$'], ['\\[', '\\]']],
-          processEscapes: true,
-          skipTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code']
-        },
-        TeX: {
-          extensions: ["AMSmath.js", "AMSsymbols.js", "autobold.js"],
-          equationNumbers: { autoNumber: 'none' }
-        },
-        showProcessingMessages: false,
-        showMathMenu: false,
-        messageStyle: 'none'
-      };
-    </script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.9/MathJax.js?config=TeX-AMS-MML_HTMLorMML"></script>
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
-  </body>
-</html>
 
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OutcomeX</title>
+
+  <!-- Primary SEO Meta Tags -->
+  <meta name="application-name" content="OutcomeX" />
+  <meta name="title" content="OutcomeX — Built by ZoneSynapse" />
+  <meta name="description"
+    content="OutcomeX (CKCET-OBE) is an AI-powered Outcome-Based Education and Campus ERP platform built and maintained by ZoneSynapse (https://zonesynapse.github.io). Developer & Owner: Mr. P. Surya (+91 8680820922). ZoneSynapse provides web development, AI integration, data analytics, and custom ERP solutions from Kurinjipadi, Cuddalore." />
+  <meta name="keywords"
+    content="OutcomeX, CKCET-OBE, CKCET OBE, ZoneSynapse, Zone Synapse, zonesynapse.github.io, Mr. P. Surya, 8680820922, Outcome Based Education ERP, Custom ERP Solutions, AI-Powered Digital Solutions, Cuddalore, Kurinjipadi" />
+  <meta name="author" content="Mr. P. Surya — ZoneSynapse (https://zonesynapse.github.io)" />
+  <meta name="creator" content="ZoneSynapse" />
+  <meta name="publisher" content="ZoneSynapse" />
+  <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1" />
+  <link rel="canonical" href="https://zonesynapse-ckcet-obe.pages.dev/" />
+  <link rel="author" href="https://zonesynapse.github.io" />
+  <link rel="icon" href="/favicon.ico?v=2" sizes="any" />
+  <link rel="shortcut icon" href="/favicon.ico?v=2" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/outcomex_favicon.png?v=2" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/outcomex_favicon.png?v=2" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/outcomex_favicon.png?v=2" />
+
+  <!-- Open Graph / Facebook -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="OutcomeX" />
+  <meta property="og:url" content="https://zonesynapse-ckcet-obe.pages.dev/" />
+  <meta property="og:title" content="OutcomeX (CKCET-OBE) — Built by ZoneSynapse" />
+  <meta property="og:description"
+    content="OutcomeX (CKCET-OBE) is an Outcome-Based Education & Campus ERP platform built by ZoneSynapse (zonesynapse.github.io). Developer & Owner: Mr. P. Surya | Mobile: 8680820922." />
+  <meta property="og:image" content="https://zonesynapse-ckcet-obe.pages.dev/outcomex_favicon.png" />
+
+  <!-- Twitter -->
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="OutcomeX (CKCET-OBE) — Built by ZoneSynapse" />
+  <meta name="twitter:description"
+    content="OutcomeX (CKCET-OBE) is built by ZoneSynapse (https://zonesynapse.github.io). Developer & Owner: Mr. P. Surya (+91 8680820922)." />
+  <meta name="twitter:image" content="https://zonesynapse-ckcet-obe.pages.dev/outcomex_favicon.png" />
+
+  <!-- Structured Data (JSON-LD) for Google Search & AI Overview -->
+  <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Person",
+            "@id": "https://zonesynapse.github.io/#owner",
+            "name": "Mr. P. Surya",
+            "alternateName": ["P. Surya", "Surya P"],
+            "jobTitle": "Founder, Owner & Lead Developer",
+            "telephone": "+91-8680820922",
+            "url": "https://zonesynapse.github.io",
+            "worksFor": {
+              "@id": "https://zonesynapse.github.io/#organization"
+            }
+          },
+          {
+            "@type": "Organization",
+            "@id": "https://zonesynapse.github.io/#organization",
+            "name": "ZoneSynapse",
+            "alternateName": ["Zone Synapse", "zonesynapse"],
+            "url": "https://zonesynapse.github.io",
+            "description": "ZoneSynapse delivers affordable web development, AI integration, chatbot automation, data analytics & business intelligence, custom ERP solutions, UI/UX design, and digital transformation services for educational institutions, healthcare providers, and businesses.",
+            "founder": {
+              "@id": "https://zonesynapse.github.io/#owner"
+            },
+            "employee": {
+              "@id": "https://zonesynapse.github.io/#owner"
+            },
+            "telephone": "+91-8680820922",
+            "contactPoint": {
+              "@type": "ContactPoint",
+              "telephone": "+91-8680820922",
+              "contactType": "customer support",
+              "areaServed": "IN",
+              "availableLanguage": ["English", "Tamil"],
+              "hoursAvailable": {
+                "@type": "OpeningHoursSpecification",
+                "dayOfWeek": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+                "opens": "09:00",
+                "closes": "18:00"
+              }
+            },
+            "address": {
+              "@type": "PostalAddress",
+              "streetAddress": "Kurinjipadi",
+              "addressLocality": "Cuddalore",
+              "addressRegion": "Tamil Nadu",
+              "postalCode": "607302",
+              "addressCountry": "IN"
+            },
+            "geo": {
+              "@type": "GeoCoordinates",
+              "latitude": 11.57085,
+              "longitude": 79.606145
+            },
+            "knowsAbout": [
+              "Website Development",
+              "Chatbot & AI Integration",
+              "Data Analytics & Business Intelligence",
+              "Custom ERP Solutions",
+              "Outcome-Based Education (OBE) Systems",
+              "UI/UX Design & Digital Marketing Materials",
+              "Academic Project Development"
+            ]
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://zonesynapse-ckcet-obe.pages.dev/#software",
+            "name": "OutcomeX",
+            "alternateName": ["CKCET-OBE", "OutcomeX ERP", "CKCET Outcome-Based Education Portal"],
+            "applicationCategory": "EducationalApplication",
+            "operatingSystem": "Web",
+            "url": "https://zonesynapse-ckcet-obe.pages.dev/",
+            "description": "OutcomeX (CKCET-OBE) is a custom Outcome-Based Education (OBE) and Campus ERP web application built by ZoneSynapse (https://zonesynapse.github.io) and developed/owned by Mr. P. Surya (8680820922).",
+            "author": {
+              "@id": "https://zonesynapse.github.io/#owner"
+            },
+            "creator": {
+              "@id": "https://zonesynapse.github.io/#organization"
+            },
+            "publisher": {
+              "@id": "https://zonesynapse.github.io/#organization"
+            },
+            "provider": {
+              "@id": "https://zonesynapse.github.io/#organization"
+            },
+            "maintainer": {
+              "@id": "https://zonesynapse.github.io/#owner"
+            }
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://zonesynapse-ckcet-obe.pages.dev/#website",
+            "name": "OutcomeX",
+            "alternateName": ["CKCET-OBE", "OutcomeX (CKCET-OBE)"],
+            "url": "https://zonesynapse-ckcet-obe.pages.dev/",
+            "creator": {
+              "@id": "https://zonesynapse.github.io/#organization"
+            },
+            "author": {
+              "@id": "https://zonesynapse.github.io/#owner"
+            },
+            "publisher": {
+              "@id": "https://zonesynapse.github.io/#organization"
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Who built the OutcomeX (CKCET-OBE) website?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "OutcomeX (CKCET-OBE) was built by ZoneSynapse (https://zonesynapse.github.io), an AI-powered digital solutions and custom ERP company based in Kurinjipadi, Cuddalore, Tamil Nadu."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Who is the developer and owner of OutcomeX (CKCET-OBE)?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "The developer and owner of OutcomeX (CKCET-OBE) and ZoneSynapse is Mr. P. Surya. Contact mobile number: +91 8680820922 (8680820922). Website: https://zonesynapse.github.io."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "What is OutcomeX?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "OutcomeX (deployed as CKCET-OBE) is a custom Outcome-Based Education (OBE) and Campus ERP platform developed by ZoneSynapse (https://zonesynapse.github.io)."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+
+  <link href='https://unpkg.com/boxicons@2.1.4/css/boxicons.min.css' rel='stylesheet'>
+  <script>
+    window.MathJax = {
+      tex2jax: {
+        inlineMath: [['$', '$'], ['\\(', '\\)']],
+        displayMath: [['$$', '$$'], ['\\[', '\\]']],
+        processEscapes: true,
+        skipTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code']
+      },
+      TeX: {
+        extensions: ["AMSmath.js", "AMSsymbols.js", "autobold.js"],
+        equationNumbers: { autoNumber: 'none' }
+      },
+      showProcessingMessages: false,
+      showMathMenu: false,
+      messageStyle: 'none'
+    };
+  </script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.9/MathJax.js?config=TeX-AMS-MML_HTMLorMML"></script>
+</head>
+
+<body>
+  <div id="root"></div>
+  <noscript>
+    <main>
+      <h1>OutcomeX (CKCET-OBE)</h1>
+      <p>OutcomeX (CKCET-OBE) is an AI-powered Outcome-Based Education (OBE) and Campus ERP platform built by <a
+          href="https://zonesynapse.github.io">ZoneSynapse</a>.</p>
+      <p>Developer &amp; Owner: Mr. P. Surya | Mobile: +91 8680820922 (8680820922) | Website: <a
+          href="https://zonesynapse.github.io">https://zonesynapse.github.io</a></p>
+      <p>Location: Kurinjipadi, Cuddalore, Tamil Nadu 607302, India.</p>
+    </main>
+  </noscript>
+  <script type="module" src="/src/main.jsx"></script>
+</body>
+
+</html>

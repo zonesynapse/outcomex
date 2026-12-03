@@ -17,11 +17,12 @@ import Layout from "../components/Layout";
 import DepartmentFeeDueModal from "../components/DepartmentFeeDueModal";
 import AnnaUniversityPhotocopyModal from "../components/AnnaUniversityPhotocopyModal";
 import PhotocopyProblemModal from "../components/PhotocopyProblemModal";
+import FeedbackSurveyManager from "../components/FeedbackSurveyManager";
 import { auth, db } from "../firebase";
 import { fetchAllCourseNamesMap, getCourseName } from "../utils/courseUtils";
 import { getQuestionPaperHTML } from '../utils/questionPaperUtils';
 import { useRegulations } from "../hooks/useRegulations";
-import { sanitizeKey, formatProgrammeKey, formatDepartmentDisplay, formatBatchDisplay, getAttendanceRecords, parseSubjectField, formatQPSetDisplay, getAllCandidateAttendanceDocIds, parseStudentAttendanceVal, extractPureDate, isDeptMatch, getDeptFromRegNo } from "../lib/utils";
+import { sanitizeKey, formatProgrammeKey, formatDepartmentDisplay, formatBatchDisplay, getAttendanceRecords, parseSubjectField, formatQPSetDisplay, getAllCandidateAttendanceDocIds, parseStudentAttendanceVal, extractPureDate, isDeptMatch, getDeptFromRegNo, matchRegulation, resolveStudentIdsFromDocEntry, buildIaCandidateStudentsMap, resolveIaClassFacultyMap, drawIaReportSignatures } from "../lib/utils";
 import { typesetMath } from "../utils/mathJaxUtils";
 
 function bsKey(key) {
@@ -522,6 +523,9 @@ const lookupStudentScoreInMap = (scoreMap, stInfo, fallbackKey) => {
   if (!scoreMap) return null;
   const candidateKeys = Array.from(new Set([
     stInfo.reg,
+    stInfo.regNo,
+    stInfo.registerNo,
+    stInfo.universityRegNo,
     stInfo.admNo,
     stInfo.admissionNo,
     stInfo.rollNo,
@@ -577,7 +581,7 @@ const iaReportMatchMeta = (docMeta, { programme, department, batch, academicYear
   return true;
 };
 
-const resolveExamMaxMark = (ciaConfigs, targetExamName, targetAY, docMeta, courseWeightageData = {}) => {
+const resolveExamMaxMark = (ciaConfigs, targetExamName, targetAY, docMeta, courseWeightageData = {}, targetReg = '') => {
   if (!targetExamName) return 100;
   const normExamName = String(targetExamName || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
   const targetAyYear = iaReportYearStartOf(targetAY);
@@ -647,13 +651,17 @@ const resolveExamMaxMark = (ciaConfigs, targetExamName, targetAY, docMeta, cours
     return null;
   };
 
-  // 1. Scan course_type_weightage (Curriculum Course Categories & Weightage per AY as configured in Image 2)
+  // 1. Scan course_type_weightage (Curriculum Course Categories & Weightage per AY/Regulation)
   if (courseWeightageData && Object.keys(courseWeightageData).length > 0) {
-    for (const [docId, docVal] of Object.entries(courseWeightageData)) {
-      const docIdClean = String(docId).toLowerCase().replace(/[^a-z0-9]/g, '');
-      const targetAyClean = String(targetAY || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const targetAyStart = targetAyYear ? String(targetAyYear).toLowerCase() : '';
+    const entries = Object.entries(courseWeightageData);
+    const targetAyClean = String(targetAY || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const targetAyStart = targetAyYear ? String(targetAyYear).toLowerCase() : '';
+    const regMatchesDoc = (docId) => !targetReg || matchRegulation(String(docId).split('_20')[0].replace(/_/g, ' '), targetReg);
 
+    // Priority A: matches BOTH regulation and academic year
+    for (const [docId, docVal] of entries) {
+      if (!regMatchesDoc(docId)) continue;
+      const docIdClean = String(docId).toLowerCase().replace(/[^a-z0-9]/g, '');
       const matchesAy = targetAY && ((targetAyClean && docIdClean.includes(targetAyClean)) || (targetAyStart && docIdClean.includes(targetAyStart)));
       if (matchesAy) {
         const m = searchDocForExamMark(docVal);
@@ -661,9 +669,18 @@ const resolveExamMaxMark = (ciaConfigs, targetExamName, targetAY, docMeta, cours
       }
     }
 
-    for (const [, docVal] of Object.entries(courseWeightageData)) {
-      const m = searchDocForExamMark(docVal);
-      if (m) return m;
+    // Priority B: matches regulation (regulation-level default)
+    if (targetReg) {
+      for (const [docId, docVal] of entries) {
+        if (!regMatchesDoc(docId)) continue;
+        const m = searchDocForExamMark(docVal);
+        if (m) return m;
+      }
+    } else {
+      for (const [, docVal] of entries) {
+        const m = searchDocForExamMark(docVal);
+        if (m) return m;
+      }
     }
   }
 
@@ -680,11 +697,12 @@ const resolveExamMaxMark = (ciaConfigs, targetExamName, targetAY, docMeta, cours
   );
   if (docMax > 0) return docMax;
 
-  // 3. Search in cia_configs for matching examName and academicYear
+  // 3. Search in cia_configs for matching examName, regulation and academicYear
   const ciaEntries = Object.entries(ciaConfigs || {});
 
   const matchedEntry = ciaEntries.find(([id, cfg]) => {
     if (!cfg) return false;
+    if (targetReg && cfg.regulation && !matchRegulation(cfg.regulation, targetReg)) return false;
     const cfgName = String(cfg.examName || cfg.exam_name || cfg.name || id || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
     if (cfgName !== normExamName) return false;
 
@@ -1341,18 +1359,20 @@ export default function HODDashboard() {
       }
 
       // Collect attendance records from already-loaded resolvedAttendanceOverview
-      const batchItems = (resolvedAttendanceOverview[reportBatch] || []).filter(item => {
+      const isSubjectSpecific = selectedReportSubjects.length > 0;
+      const allBatchItems = (resolvedAttendanceOverview[reportBatch] || []).filter(item => {
         if (reportAcademicYear && item.ay && item.ay.replace(/_/g, '-') !== reportAcademicYear.replace(/_/g, '-')) return false;
         const itemSem = String(item.sem || '').match(/\d+/)?.[0] || String(item.sem || '');
         const repSem = String(reportSemester || '').match(/\d+/)?.[0] || String(reportSemester || '');
         if (repSem && itemSem && itemSem !== repSem) return false;
         if (reportSection && item.section && item.section !== reportSection && item.section !== '') return false;
-        if (selectedReportSubjects.length > 0 && !selectedReportSubjects.map(s => s.toLowerCase()).includes(item.subjectCode?.toLowerCase())) return false;
         return true;
       });
+      const batchItems = isSubjectSpecific
+        ? allBatchItems.filter(item => selectedReportSubjects.map(s => s.toLowerCase()).includes(item.subjectCode?.toLowerCase()))
+        : allBatchItems;
 
       // ─── Direct Firestore Attendance Candidate Probing for Target Batch & Subjects ───
-      const isSubjectSpecific = selectedReportSubjects.length > 0;
       const allBatchCodes = [...new Set([
         ...(availableReportSubjects || []).map(s => s.code),
         ...batchItems.map(i => i.subjectCode)
@@ -1468,11 +1488,13 @@ export default function HODDashboard() {
         }
       }
 
-      // ─── CHECK PENDING / UNMARKED ATTENDANCE IN DATE RANGE (Only for past and today's dates) ───
+      // ─── CHECK PENDING / UNMARKED ATTENDANCE IN DATE RANGE (Only within configured Academic Calendar range & past/today) ───
       const pendingList = [];
       const dayScheduleMap = timetableAllocation[reportBatch] || {};
-      const curDate = new Date(effectiveFrom + 'T00:00:00');
-      const endDateObj = new Date(effectiveTo + 'T00:00:00');
+      const clampedPendingFrom = (reportDateRange.min && effectiveFrom < reportDateRange.min) ? reportDateRange.min : effectiveFrom;
+      const clampedPendingTo = (reportDateRange.max && effectiveTo > reportDateRange.max) ? reportDateRange.max : effectiveTo;
+      const curDate = new Date(clampedPendingFrom + 'T00:00:00');
+      const endDateObj = new Date(clampedPendingTo + 'T00:00:00');
       const todayStr = formatDateKey(new Date());
 
       const normSubCode = (s) => String(s || '').trim().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
@@ -1509,6 +1531,7 @@ export default function HODDashboard() {
             });
 
             Object.entries(expandedDaySchedule).forEach(([periodNum, codes]) => {
+              const scheduledCodesInPeriod = new Set(codes.map(c => normSubCode(c)));
               codes.forEach(code => {
                 const normC = normSubCode(code);
                 if (isSubjectSpecific) {
@@ -1533,7 +1556,23 @@ export default function HODDashboard() {
                   !!probedRecordsBySubject[code.toLowerCase()]?.[recordKey] ||
                   !!probedRecordsBySubject[normC]?.[recordKey];
 
-                const hasRecord = hasEvent || hasSubjectRecord;
+                // Check if a substitute subject (not separately scheduled in this period) already marked attendance
+                const hasSubstituteRecord = !hasSubjectRecord && (
+                  recordsMap[recordKey]?.some(r => {
+                    const rCode = normSubCode(r.subjectCode);
+                    return rCode && !scheduledCodesInPeriod.has(rCode);
+                  }) ||
+                  allBatchItems.some(i => {
+                    const bCode = normSubCode(i.subjectCode);
+                    return bCode && !scheduledCodesInPeriod.has(bCode) && Boolean(i.attRecords?.[recordKey]);
+                  }) ||
+                  Object.entries(probedRecordsBySubject).some(([pCode, pRecs]) => {
+                    const normP = normSubCode(pCode);
+                    return normP && !scheduledCodesInPeriod.has(normP) && Boolean(pRecs?.[recordKey]);
+                  })
+                );
+
+                const hasRecord = hasEvent || hasSubjectRecord || hasSubstituteRecord;
 
                 if (!hasRecord) {
                   // Resilient faculty and subject name resolution
@@ -2804,7 +2843,7 @@ export default function HODDashboard() {
                   const fDept = fd.department || fd.assignedDepartment || fd.dept || fd.departmentName || "";
                   if (fDept) setHodDepartment(fDept);
                 }
-              }).catch(() => {});
+              }).catch(() => { });
             }
           }
           setHodLoading(false);
@@ -3200,12 +3239,19 @@ export default function HODDashboard() {
           const name = typeof val === 'object' && val !== null ? (val.name || val.displayName || '') : val;
           if (name && typeof name === 'string') {
             seenRegs.add(cleanKey);
+            const { regNo, admNo, admissionNo, rollNo, uid, rawObj, statusMeta } = resolveStudentIdsFromDocEntry(data, key, val);
             list.push({
               reg: key,
+              regNo,
+              admNo,
+              admissionNo,
+              rollNo,
+              uid,
+              statusMeta,
               name,
               batch: batch || "-",
               docId,
-              raw: typeof val === 'object' && val !== null ? val : {}
+              raw: rawObj
             });
           }
         });
@@ -3429,7 +3475,7 @@ export default function HODDashboard() {
                 return { ...a, attRecords, facultyUid: a.uid, attDocId: finalDocId };
               }
             }
-          } catch (_) {}
+          } catch (_) { }
 
           return { ...a, attRecords, facultyUid: a.uid, attDocId: finalDocId };
         };
@@ -3484,18 +3530,46 @@ export default function HODDashboard() {
       for (const [batch, items] of Object.entries(attendanceOverview)) {
         const first = items[0];
         if (!first) continue;
-        const ttKey = `${first.progKey}_${first.attDeptKey}_${sanitizeKey(first.batch)}_${sanitizeKey(first.ay)}_${first.sem}`;
-        console.log('[Timetable] Looking up key:', ttKey, '| batch:', batch, '| progKey:', first.progKey, '| deptKey:', first.attDeptKey);
+        const deptVariants = Array.from(new Set([
+          first.attDeptKey,
+          String(first.attDeptKey || '').replace(/\s+/g, '_'),
+          String(hodDepartment || '').replace(/[^a-zA-Z0-9]/g, '_'),
+          sanitizeKey(hodDepartment || ''),
+        ].filter(Boolean)));
+        const secSuffixes = first.section ? [`_${sanitizeKey(first.section)}`, ''] : [''];
+        const candidateKeys = [];
+        deptVariants.forEach(dk => {
+          secSuffixes.forEach(ss => {
+            candidateKeys.push(`${first.progKey}_${dk}_${sanitizeKey(first.batch)}_${sanitizeKey(first.ay)}_${first.sem}${ss}`);
+          });
+        });
+        const uniqueKeys = Array.from(new Set(candidateKeys));
+
         try {
-          const snap = await getDoc(doc(db, 'timetable_allocations', ttKey));
-          if (snap.exists()) {
-            const data = snap.data();
-            console.log('[Timetable] Found for', batch, '| subjectAllocation:', data.subjectAllocation);
-            newMap[batch] = data.subjectAllocation || {};
-          } else {
-            console.log('[Timetable] No doc found for key:', ttKey);
+          const snaps = await Promise.allSettled(uniqueKeys.map(k => getDoc(doc(db, 'timetable_allocations', k))));
+          let bestData = null;
+          let bestScore = -1;
+          for (const res of snaps) {
+            if (res.status === 'fulfilled' && res.value.exists()) {
+              const data = res.value.data();
+              const alloc = data.subjectAllocation || {};
+              const slotCount = Object.values(alloc).reduce((sum, dayObj) => {
+                if (!dayObj || typeof dayObj !== 'object') return sum;
+                return sum + Object.keys(dayObj).length;
+              }, 0);
+              const ts = data.updatedAt?.toMillis?.() || (data.updatedAt ? new Date(data.updatedAt).getTime() : 0) || 0;
+              // Prefer doc with actual scheduled slots; break ties by most recent updatedAt
+              const score = slotCount * 1e13 + ts;
+              if (score > bestScore) {
+                bestScore = score;
+                bestData = data;
+              }
+            }
           }
-        } catch (e) { console.warn('[Timetable] fetch error for', ttKey, e); }
+          if (bestData) {
+            newMap[batch] = bestData.subjectAllocation || {};
+          }
+        } catch (e) { console.warn('[Timetable] fetch error for', batch, e); }
       }
       console.log('[Timetable] Final timetableAllocation:', newMap);
       setTimetableAllocation(newMap);
@@ -3522,22 +3596,31 @@ export default function HODDashboard() {
     const selected = new Date(attendanceDate + 'T00:00:00');
     return semesterConfigs.filter(cfg => {
       if (!cfg.startDate || !cfg.endDate) return false;
+      if (hodProgramme && cfg.programme && formatProgrammeKey(cfg.programme) !== formatProgrammeKey(hodProgramme)) return false;
       const start = new Date(cfg.startDate + 'T00:00:00');
       const end = new Date(cfg.endDate + 'T00:00:00');
       return selected >= start && selected <= end;
     });
-  }, [semesterConfigs, attendanceDate]);
+  }, [semesterConfigs, attendanceDate, hodProgramme]);
 
   const attendanceDateOutsideSemester = useMemo(() => {
-    if (!semesterConfigs.length) return false;
+    const relevant = semesterConfigs.filter(cfg => {
+      const attStart = cfg.attendanceStartDate || cfg.startDate;
+      const attEnd = cfg.attendanceEndDate || cfg.endDate;
+      if (!attStart || !attEnd) return false;
+      if (hodProgramme && cfg.programme && formatProgrammeKey(cfg.programme) !== formatProgrammeKey(hodProgramme)) return false;
+      return true;
+    });
+    if (!relevant.length) return false;
     const selected = new Date(attendanceDate + 'T00:00:00');
-    return !semesterConfigs.some(cfg => {
-      if (!cfg.startDate || !cfg.endDate) return false;
-      const s = new Date(cfg.startDate + 'T00:00:00');
-      const e = new Date(cfg.endDate + 'T00:00:00');
+    return !relevant.some(cfg => {
+      const attStart = cfg.attendanceStartDate || cfg.startDate;
+      const attEnd = cfg.attendanceEndDate || cfg.endDate;
+      const s = new Date(attStart + 'T00:00:00');
+      const e = new Date(attEnd + 'T00:00:00');
       return selected >= s && selected <= e;
     });
-  }, [semesterConfigs, attendanceDate]);
+  }, [semesterConfigs, attendanceDate, hodProgramme]);
 
   const attendanceDateEvents = useMemo(() => academicEvents[attendanceDate] || [], [academicEvents, attendanceDate]);
   const attendanceDateIsHoliday = useMemo(() => attendanceDateEvents.some(e => e.type === 'Holiday'), [attendanceDateEvents]);
@@ -3629,6 +3712,29 @@ export default function HODDashboard() {
       return result;
     }
     Object.entries(resolvedAttendanceOverview).forEach(([batch, items]) => {
+      // Enforce Academic Calendar semester_config date range per batch & semester
+      const batchSemNum = items[0]?.sem ? (parseInt(String(items[0].sem).replace(/\D/g, ''), 10) || null) : null;
+      const batchSemType = batchSemNum ? (batchSemNum % 2 === 1 ? 'Odd' : 'Even') : '';
+      const batchConfigs = semesterConfigs.filter(cfg => {
+        if (!cfg.startDate || !cfg.endDate) return false;
+        if (hodProgramme && cfg.programme && formatProgrammeKey(cfg.programme) !== formatProgrammeKey(hodProgramme)) return false;
+        const cfgBatches = Array.isArray(cfg.batch) ? cfg.batch : (cfg.batch ? [cfg.batch] : []);
+        const batchOk = cfgBatches.some(b => String(b).trim() === batch || (batch.match(/\d{4}/)?.[0] && String(b).includes(batch.match(/\d{4}/)[0])));
+        if (!batchOk) return false;
+        if (batchSemType && cfg.semesterType && String(cfg.semesterType).toLowerCase() !== batchSemType.toLowerCase()) return false;
+        return true;
+      });
+      if (batchConfigs.length > 0) {
+        const inBatchRange = batchConfigs.some(cfg => {
+          const attStart = cfg.attendanceStartDate || cfg.startDate;
+          const attEnd = cfg.attendanceEndDate || cfg.endDate;
+          return attendanceDate >= attStart && attendanceDate <= attEnd;
+        });
+        if (!inBatchRange) {
+          return; // Skip batches whose configured attendance range does not cover attendanceDate
+        }
+      }
+
       const rows = [];
       let daySchedule = (timetableAllocation[batch] || {})[dayName];
       // Expand continuous periods into individual entries
@@ -3894,10 +4000,10 @@ export default function HODDashboard() {
     return result;
   }, [resolvedAttendanceOverview, attendanceDate, availablePeriods, timetableAllocation, activeSemesters, usersMap, academicEvents]);
 
-  // Available batches for HOD
+  // Available batches for HOD (include all department batches regardless of today's attendance cutoff)
   const availableReportBatches = useMemo(() => {
-    return Object.keys(attendanceWithPeriods).sort();
-  }, [attendanceWithPeriods]);
+    return Object.keys(resolvedAttendanceOverview).sort();
+  }, [resolvedAttendanceOverview]);
 
   // Available sections for chosen batch
   const availableReportSections = useMemo(() => {
@@ -3969,37 +4075,55 @@ export default function HODDashboard() {
       const code = item.subjectCode;
       if (!seen.has(code)) {
         seen.add(code);
-        const name = subjectNamesMap[code] || item.subjectName || code;
+        const name = getCourseName(subjectNamesMap, code, hodDepartment, hodProgramme) || item.subjectName || code;
         unique.push({ code, name });
       }
     });
     return unique.sort((a, b) => a.code.localeCompare(b.code));
-  }, [reportBatch, reportSemester, reportSection, reportBatchItems, subjectNamesMap, nonObeSubjectCodes]);
+  }, [reportBatch, reportSemester, reportSection, reportBatchItems, subjectNamesMap, nonObeSubjectCodes, hodDepartment, hodProgramme]);
 
   const availableReportExams = useMemo(() => {
     if (!reportSemester) return [];
+    const progKey = formatProgrammeKey(hodProgramme || '');
+    const batchReg = reportBatch
+      ? (getRegulationForBatch(progKey, reportBatch) || getRegulationForBatch('', reportBatch))
+      : '';
     const ciaArray = Array.isArray(ciaConfigs) ? Object.values(ciaConfigs) : Object.values(ciaConfigs || {});
     const exams = [];
     const seen = new Set();
     ciaArray.forEach(cfg => {
       if (!cfg) return;
       if (cfg.isPractical || cfg.isAssignment || cfg.isActivity || cfg.isProject || cfg.isIndirectAssessment || cfg.isUniversity) return;
-      const examName = cfg.examName || cfg.exam_name || cfg.name || '';
-      if (!examName || seen.has(examName)) return;
+      const examName = String(cfg.examName || cfg.exam_name || cfg.name || '').trim();
+      if (!examName) return;
+      if (/practical|observation|record|viva|project|review|survey|exit|indirect|end\s*sem|ese|university|assignment|activity/i.test(examName)) return;
+      if (batchReg && cfg.regulation && !matchRegulation(cfg.regulation, batchReg)) return;
+      if (cfg.program && progKey && formatProgrammeKey(cfg.program) !== progKey) return;
+      if (cfg.department && hodDepartment && !isDeptMatch(cfg.department, hodDepartment)) return;
+      const cfgAy = cfg.academicYear || cfg.academic_year || '';
+      if (cfgAy && reportAcademicYear) {
+        const y1 = iaReportYearStartOf(cfgAy), y2 = iaReportYearStartOf(reportAcademicYear);
+        if (y1 && y2 ? y1 !== y2 : String(cfgAy).trim() !== String(reportAcademicYear).trim()) return;
+      }
       const cfgSem = deriveIAReportSemesterNumber(cfg.semester);
       if (cfgSem && cfgSem !== Number(reportSemester)) return;
-      seen.add(examName);
-      const maxForExam = resolveExamMaxMark(ciaConfigs, examName, reportAcademicYear, null, courseWeightageData);
+      const normName = examName.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (!normName || seen.has(normName)) return;
+      seen.add(normName);
+      const maxForExam = resolveExamMaxMark(ciaConfigs, examName, reportAcademicYear, null, courseWeightageData, batchReg);
       exams.push({ id: cfg.id || examName, name: examName, totalMarks: maxForExam });
     });
     if (exams.length === 0) {
-      ['IA 1', 'IA 2', 'IA 3', 'Model Exam'].forEach(name => {
-        const maxForExam = resolveExamMaxMark(ciaConfigs, name, reportAcademicYear, null, courseWeightageData);
+      const defaults = (batchReg && /202[6-9]|203\d/i.test(batchReg))
+        ? ['CIA 1', 'CIA 2', 'CIA 3']
+        : ['IA 1', 'IA 2', 'IA 3', 'Model Exam'];
+      defaults.forEach(name => {
+        const maxForExam = resolveExamMaxMark(ciaConfigs, name, reportAcademicYear, null, courseWeightageData, batchReg);
         exams.push({ id: name, name, totalMarks: maxForExam });
       });
     }
-    return exams;
-  }, [ciaConfigs, reportSemester, reportAcademicYear, courseWeightageData]);
+    return exams.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+  }, [ciaConfigs, reportSemester, reportBatch, reportAcademicYear, courseWeightageData, hodProgramme, hodDepartment, getRegulationForBatch]);
 
   // Determine current academic year (Jul→Dec = current+next, Jan→Jun = prev-current)
   const currentAcademicYear = useMemo(() => {
@@ -4081,22 +4205,42 @@ export default function HODDashboard() {
     }
   }, [reportAcademicYear, reportBatch, semesterConfigs, reportBatchItems, semesterNumFor]);
 
-  // Date range allowed by semester_config (AcademicCalendar) for the selected batch
-  // Reuses activeSemesters (filtered by today's date, same as attendance status)
+  // Date range allowed by semester_config (AcademicCalendar) for the selected batch, academic year & semester
   const reportDateRange = useMemo(() => {
-    const active = activeSemesters.filter(cfg => {
-      if (!reportBatch) return true;
-      const batches = Array.isArray(cfg.batch) ? cfg.batch : [cfg.batch];
-      return batches.some(b => String(b) === reportBatch);
-    });
+    const normAy = (v) => String(v || '').replace(/_/g, '-').trim();
+    const selAy = normAy(reportAcademicYear);
+    const selSemNum = reportSemester ? (parseInt(String(reportSemester).replace(/\D/g, ''), 10) || null) : null;
+    const selSemType = selSemNum ? (selSemNum % 2 === 1 ? 'Odd' : 'Even') : '';
+
+    const matchCfg = (cfg, requireBatch = true, requireSem = true) => {
+      if (!cfg.startDate || !cfg.endDate) return false;
+      if (hodProgramme && cfg.programme && formatProgrammeKey(cfg.programme) !== formatProgrammeKey(hodProgramme)) return false;
+      if (selAy && cfg.academicYear && normAy(cfg.academicYear) !== selAy) return false;
+      if (requireBatch && reportBatch) {
+        const batches = Array.isArray(cfg.batch) ? cfg.batch : (cfg.batch ? [cfg.batch] : []);
+        const bStart = reportBatch.match(/\d{4}/)?.[0] || '';
+        if (!batches.some(b => String(b) === reportBatch || (bStart && String(b).includes(bStart)))) return false;
+      }
+      if (requireSem && selSemType && cfg.semesterType) {
+        if (String(cfg.semesterType).toLowerCase() !== selSemType.toLowerCase()) return false;
+      }
+      return true;
+    };
+
+    let matched = semesterConfigs.filter(cfg => matchCfg(cfg, true, true));
+    if (matched.length === 0) matched = semesterConfigs.filter(cfg => matchCfg(cfg, false, true));
+    if (matched.length === 0) matched = semesterConfigs.filter(cfg => matchCfg(cfg, false, false));
+
     let min = null;
     let max = null;
-    active.forEach(cfg => {
-      if (!min || cfg.startDate < min) min = cfg.startDate;
-      if (!max || cfg.endDate > max) max = cfg.endDate;
+    matched.forEach(cfg => {
+      const attStart = cfg.attendanceStartDate || cfg.startDate;
+      const attEnd = cfg.attendanceEndDate || cfg.endDate;
+      if (attStart && (!min || attStart < min)) min = attStart;
+      if (attEnd && (!max || attEnd > max)) max = attEnd;
     });
     return { min, max };
-  }, [activeSemesters, reportBatch]);
+  }, [semesterConfigs, hodProgramme, reportBatch, reportAcademicYear, reportSemester]);
 
   const reportDatesOutsideSemester = useMemo(() => {
     if (!reportDateRange.min || !reportDateRange.max) return false;
@@ -4158,34 +4302,31 @@ export default function HODDashboard() {
 
         const colRef = collection(db, 'marks');
 
-        // Collect all candidate students
-        const studentMap = new Map();
-        sectionStudents.forEach(st => {
-          if (!st.reg && !st.admNo) return;
-          if (reportBatch && st.batch !== reportBatch) return;
-          if (reportSection) {
-            const stSec = st.docId?.split('_').find(p => p.startsWith('Sec-'));
-            if (stSec && stSec !== reportSection) return;
-          }
-          const key = st.reg || st.admNo || '';
-          if (key) {
-            studentMap.set(key, {
-              reg: st.reg || '',
-              admNo: st.admNo || st.admissionNo || st.rollNo || '',
-              admissionNo: st.admissionNo || '',
-              rollNo: st.rollNo || '',
-              uid: st.uid || '',
-              name: st.name || allStudentNames[st.reg] || '',
-              batch: st.batch || '',
-              section: st.docId?.split('_').find(p => p.startsWith('Sec-')) || ''
-            });
-          }
+        // Collect all candidate students (resolving University Register Number from students / section index / student_index)
+        const studentMap = await buildIaCandidateStudentsMap({
+          db,
+          sectionStudents,
+          reportBatch,
+          reportSection,
+          reportAcademicYear,
+          reportSemester,
+          department: hodDepartment || '',
+          allStudentNames
         });
+        if (cancelled) return;
 
         const unsub = onSnapshot(colRef, async (snap) => {
           if (cancelled) return;
 
-          const defaultExamMax = resolveExamMaxMark(ciaConfigs, iaReportExam, reportAcademicYear, null, courseWeightageData) || 100;
+          const progKey = formatProgrammeKey(hodProgramme || '');
+          const batchReg = reportBatch
+            ? (getRegulationForBatch(progKey, reportBatch) || getRegulationForBatch('', reportBatch))
+            : '';
+          const defaultExamMax = resolveExamMaxMark(ciaConfigs, iaReportExam, reportAcademicYear, null, courseWeightageData, batchReg) || 100;
+
+          const stripSet = (s) => String(s || '').replace(/\s*\(?\s*set\s*[-_:.]?\s*([0-9]+|[a-z])\s*\)?\s*$/i, '').trim();
+          const normExam = (s) => stripSet(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+          const targetExamNorm = normExam(iaReportExam);
 
           const subjectMap = new Map();
           const subjectStudentScores = new Map();
@@ -4195,7 +4336,9 @@ export default function HODDashboard() {
             if (!iaReportMatchMeta(meta, { department: hodDepartment || '', batch: reportBatch, academicYear: reportAcademicYear, semester: reportSemester })) return;
 
             const docExamName = meta.examName || meta.exam || '';
-            if (docExamName !== iaReportExam && doc.id !== iaReportExam) return;
+            const docExamNorm = normExam(docExamName);
+            const docMetaExamNorm = normExam(meta.exam);
+            if (docExamNorm !== targetExamNorm && docMetaExamNorm !== targetExamNorm && doc.id !== iaReportExam) return;
 
             const rawSub = meta.subject || '';
             const subCode = parseIAReportSubjectCode(rawSub);
@@ -4209,11 +4352,11 @@ export default function HODDashboard() {
             const hasMarks = Object.values(studentsObj).some(val => val != null);
             if (!hasMarks) return;
 
-            const maxForExam = resolveExamMaxMark(ciaConfigs, iaReportExam, reportAcademicYear, meta, courseWeightageData) || defaultExamMax;
+            const maxForExam = resolveExamMaxMark(ciaConfigs, iaReportExam, reportAcademicYear, meta, courseWeightageData, batchReg) || defaultExamMax;
 
             if (!subjectMap.has(subCode)) {
               const matchedSubject = availableReportSubjects.find(s => s.code === subCode);
-              const subName = matchedSubject?.name || subjectNamesMap[subCode] || rawSub;
+              const subName = matchedSubject?.name || getCourseName(subjectNamesMap, subCode, hodDepartment, hodProgramme) || rawSub;
               subjectMap.set(subCode, { id: subCode, code: subCode, name: subName, max: maxForExam });
             } else {
               const existingSub = subjectMap.get(subCode);
@@ -4280,7 +4423,9 @@ export default function HODDashboard() {
               const avgNum = totalMax > 0 ? (totalScored / totalMax) * 100 : 0;
               const isPass = hasAnyRecord && !allAbsent && !hasAnyFail && avgNum >= 50;
               studentData.push({
-                reg: stInfo.reg || key,
+                reg: stInfo.regNo || stInfo.reg || key,
+                regNo: stInfo.regNo || '',
+                admNo: stInfo.admNo || key,
                 name: stInfo.name || allStudentNames[key] || '',
                 marks,
                 total: totalScored,
@@ -4293,7 +4438,7 @@ export default function HODDashboard() {
             }
           });
 
-          studentData.sort((a, b) => (a.reg || '').localeCompare(b.reg || '', undefined, { numeric: true }));
+          studentData.sort((a, b) => (a.reg || '').localeCompare(b.reg || '', undefined, { numeric: true, sensitivity: 'base' }));
 
           // Calculate subject-wise statistics
           const subjectStats = {};
@@ -4356,37 +4501,17 @@ export default function HODDashboard() {
             passPercentage: overallPassPct
           };
 
-          // Fetch Faculty Names for subjects from subject_assignments & users
-          const facultyMap = {};
-          try {
-            const assignSnap = await getDocs(collection(db, 'subject_assignments'));
-            const userSnap = await getDocs(collection(db, 'users'));
-            const userNames = {};
-            userSnap.forEach(d => {
-              const ud = d.data();
-              userNames[d.id] = ud?.facultyName || ud?.displayName || ud?.name || '';
-            });
-
-            assignSnap.forEach(doc => {
-              const data = doc.data();
-              Object.entries(data).forEach(([uid, subs]) => {
-                if (Array.isArray(subs) && userNames[uid]) {
-                  subs.forEach(s => {
-                    const sCode = parseIAReportSubjectCode(s);
-                    if (sCode) {
-                      if (!facultyMap[sCode]) {
-                        facultyMap[sCode] = userNames[uid];
-                      } else if (!facultyMap[sCode].includes(userNames[uid])) {
-                        facultyMap[sCode] += `, ${userNames[uid]}`;
-                      }
-                    }
-                  });
-                }
-              });
-            });
-          } catch (err) {
-            console.warn('Faculty map resolution error:', err);
-          }
+          // Fetch Faculty Names strictly scoped to this class (department, batch, AY, semester, section)
+          const facultyMap = await resolveIaClassFacultyMap({
+            db,
+            department: hodDepartment || '',
+            programme: hodProgramme || '',
+            batch: reportBatch,
+            academicYear: reportAcademicYear,
+            semester: reportSemester,
+            section: reportSection,
+            parseSubjectCode: parseIAReportSubjectCode
+          });
 
           setIaReportData({
             type: 'exam',
@@ -4414,7 +4539,7 @@ export default function HODDashboard() {
       }
     })();
     return () => { cancelled = true; };
-  }, [iaReportExam, reportBatch, reportAcademicYear, reportSemester, reportSection, hodDepartment, sectionStudents, allStudentNames, ciaConfigs, availableReportSubjects, subjectNamesMap, nonObeSubjectCodes, courseWeightageData]);
+  }, [iaReportExam, reportBatch, reportAcademicYear, reportSemester, reportSection, hodDepartment, hodProgramme, getRegulationForBatch, sectionStudents, allStudentNames, ciaConfigs, availableReportSubjects, subjectNamesMap, nonObeSubjectCodes, courseWeightageData]);
 
   const handleExportIAReportPDF = async () => {
     if (!iaReportData || !iaReportData.students || iaReportData.students.length === 0) return;
@@ -4422,7 +4547,7 @@ export default function HODDashboard() {
     try {
       const doc = new jsPDF({ orientation: 'portrait', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
-      const margin = 10;
+      const margin = 8;
 
       // Load logo from /logo.png
       const logoBase64 = await getBase64ImageFromUrl('/logo.png');
@@ -4521,41 +4646,57 @@ export default function HODDashboard() {
           { content: `${iaReportData.overallStats?.passPercentage ?? "0.00"}%`, colSpan: 1, styles: { halign: 'center', fontStyle: 'bold', textColor: [67, 56, 202] } }
         ],
         [
-          { content: 'Faculty Name', colSpan: 3, styles: { halign: 'left', fontStyle: 'bold', fillColor: [241, 245, 249] } },
-          ...iaReportData.columns.map(col => ({ content: iaReportData.facultyMap?.[col.code] || '—', styles: { halign: 'center', fontStyle: 'bold', fontSize: 6.5 } })),
-          { content: '—', colSpan: 1, styles: { halign: 'center' } }
+          { content: 'Faculty Name', colSpan: 3, styles: { halign: 'left', fontStyle: 'bold', fillColor: [241, 245, 249], valign: 'middle' } },
+          ...iaReportData.columns.map(col => ({ content: iaReportData.facultyMap?.[col.code] || '—', styles: { halign: 'center', fontStyle: 'bold', fontSize: 5.5, valign: 'middle', cellPadding: 1.2 } })),
+          { content: '—', colSpan: 1, styles: { halign: 'center', valign: 'middle' } }
         ],
         [
-          { content: 'Faculty Signature', colSpan: 3, styles: { halign: 'left', fontStyle: 'bold', fillColor: [241, 245, 249] } },
-          ...iaReportData.columns.map(() => ({ content: '', styles: { halign: 'center' } })),
-          { content: '', colSpan: 1, styles: { halign: 'center' } }
+          { content: 'Faculty Signature', colSpan: 3, styles: { halign: 'left', fontStyle: 'bold', fillColor: [241, 245, 249], valign: 'middle', minCellHeight: 14 } },
+          ...iaReportData.columns.map(() => ({ content: '', styles: { halign: 'center', minCellHeight: 14, fillColor: [255, 255, 255] } })),
+          { content: '', colSpan: 1, styles: { halign: 'center', minCellHeight: 14, fillColor: [255, 255, 255] } }
         ]
       ];
 
+      const statusColIdx = 3 + iaReportData.columns.length;
+      const colStyles = {
+        0: { cellWidth: 8, halign: 'center' },
+        1: { cellWidth: 21, halign: 'center', fontStyle: 'bold' },
+        2: { cellWidth: 30, halign: 'left' },
+        [statusColIdx]: { cellWidth: 14, halign: 'center', fontStyle: 'bold' }
+      };
+
       autoTable(doc, {
         startY: headerStartY + 10,
+        margin: { left: margin, right: margin },
         head: head,
         body: body,
         foot: foot,
         showFoot: 'lastPage',
         theme: 'grid',
         styles: {
-          fontSize: 7,
-          cellPadding: 1.5,
+          fontSize: 6.5,
+          cellPadding: 1.3,
           valign: 'middle',
-          overflow: 'linebreak'
+          overflow: 'linebreak',
+          lineWidth: 0.2,
+          lineColor: [203, 213, 225]
         },
+        columnStyles: colStyles,
         headStyles: {
           fillColor: [18, 12, 122],
           textColor: [255, 255, 255],
           fontStyle: 'bold',
           halign: 'center',
-          fontSize: 7
+          fontSize: 6.5,
+          lineWidth: 0.2,
+          lineColor: [30, 58, 138]
         },
         footStyles: {
           fillColor: [248, 250, 252],
           textColor: [30, 41, 59],
-          fontSize: 6.5
+          fontSize: 6,
+          lineWidth: 0.25,
+          lineColor: [203, 213, 225]
         },
         didParseCell: function (data) {
           if (data.section === 'body') {
@@ -4579,6 +4720,8 @@ export default function HODDashboard() {
           }
         }
       });
+
+      drawIaReportSignatures(doc, margin);
 
       const blob = doc.output('blob');
       const blobUrl = URL.createObjectURL(blob);
@@ -5327,10 +5470,10 @@ export default function HODDashboard() {
                     <button
                       onClick={() => handleOpenAttitudeModal(app)}
                       className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-xs ${(app.attitudeSubmittedToPrincipal === true || app.attitudeEvaluation?.submittedToPrincipal === true)
-                          ? "bg-teal-700 hover:bg-teal-800 text-white"
-                          : (app.attitudeDraft || (app.attitudeEvaluation?.ratings && Object.keys(app.attitudeEvaluation.ratings).length > 0))
-                            ? "bg-amber-600 hover:bg-amber-700 text-white"
-                            : "bg-indigo-600 hover:bg-indigo-700 text-white"
+                        ? "bg-teal-700 hover:bg-teal-800 text-white"
+                        : (app.attitudeDraft || (app.attitudeEvaluation?.ratings && Object.keys(app.attitudeEvaluation.ratings).length > 0))
+                          ? "bg-amber-600 hover:bg-amber-700 text-white"
+                          : "bg-indigo-600 hover:bg-indigo-700 text-white"
                         }`}
                       title={
                         (app.attitudeSubmittedToPrincipal === true || app.attitudeEvaluation?.submittedToPrincipal === true)
@@ -5643,10 +5786,10 @@ export default function HODDashboard() {
                       </td>
                       <td className="p-3 text-center">
                         <span className={`text-[10px] font-black px-2.5 py-0.5 rounded-full border uppercase ${app.status === 'Moved to Exam Cell' || app.status === 'Recommended to Exam Cell'
-                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                            : app.status === 'Revoked by HOD'
-                              ? 'bg-rose-50 text-rose-800 border-rose-300'
-                              : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : app.status === 'Revoked by HOD'
+                            ? 'bg-rose-50 text-rose-800 border-rose-300'
+                            : 'bg-indigo-50 text-indigo-800 border-indigo-200'
                           }`}>
                           {app.status === 'Moved to Exam Cell' ? 'Moved to Exam Cell' : app.status === 'Revoked by HOD' ? 'Revoked (Returned)' : 'Submitted to HOD'}
                         </span>
@@ -5823,8 +5966,8 @@ export default function HODDashboard() {
                       <div className="text-right shrink-0">
                         <span className="block text-[9px] font-black text-indigo-400 uppercase tracking-widest">Calculated Grade</span>
                         <span className={`text-xl font-black ${calculateNonTeachingGrade(Object.values(nonTeachingEvalMarks).reduce((a, b) => a + (Number(b) || 0), 0)) === 'A' ? 'text-emerald-600' :
-                            calculateNonTeachingGrade(Object.values(nonTeachingEvalMarks).reduce((a, b) => a + (Number(b) || 0), 0)) === 'B' ? 'text-blue-600' :
-                              calculateNonTeachingGrade(Object.values(nonTeachingEvalMarks).reduce((a, b) => a + (Number(b) || 0), 0)) === 'C' ? 'text-amber-600' : 'text-rose-600'
+                          calculateNonTeachingGrade(Object.values(nonTeachingEvalMarks).reduce((a, b) => a + (Number(b) || 0), 0)) === 'B' ? 'text-blue-600' :
+                            calculateNonTeachingGrade(Object.values(nonTeachingEvalMarks).reduce((a, b) => a + (Number(b) || 0), 0)) === 'C' ? 'text-amber-600' : 'text-rose-600'
                           }`}>
                           Grade {calculateNonTeachingGrade(Object.values(nonTeachingEvalMarks).reduce((a, b) => a + (Number(b) || 0), 0))}
                         </span>
@@ -5857,8 +6000,8 @@ export default function HODDashboard() {
                                         disabled={appraisalReview.status !== "Submitted" && appraisalReview.status !== "Returned"}
                                         onClick={() => setNonTeachingEvalMarks({ ...nonTeachingEvalMarks, [cat.id]: mVal })}
                                         className={`w-7 h-7 rounded-lg text-xs font-black transition-all ${currentScore === mVal
-                                            ? "bg-indigo-600 text-white shadow-md scale-105"
-                                            : "bg-zinc-100 hover:bg-zinc-200 text-zinc-700"
+                                          ? "bg-indigo-600 text-white shadow-md scale-105"
+                                          : "bg-zinc-100 hover:bg-zinc-200 text-zinc-700"
                                           } disabled:opacity-75`}
                                       >
                                         {mVal}
@@ -6656,10 +6799,10 @@ export default function HODDashboard() {
             {reportDateRange.min && reportDateRange.max && (
               <div className="px-4 py-3 rounded-2xl bg-blue-50 border border-blue-100 text-[11px] font-semibold text-blue-700 flex items-center gap-2 flex-wrap">
                 <CalendarCheck2 size={14} className="text-blue-500" />
-                <span>Academic semester range: <strong>{reportDateRange.min}</strong> to <strong>{reportDateRange.max}</strong>. Report dates must fall within this range.</span>
+                <span>Attendance range: <strong>{reportDateRange.min}</strong> to <strong>{reportDateRange.max}</strong>. Report dates must fall within this range.</span>
                 {reportDatesOutsideSemester && (
                   <span className="ml-auto inline-flex items-center gap-1 text-rose-600 bg-rose-100/60 px-2.5 py-0.5 rounded-full border border-rose-200/50 text-[10px] font-bold">
-                    <AlertCircle size={12} /> Outside Semester Range
+                    <AlertCircle size={12} /> Outside Attendance Range
                   </span>
                 )}
               </div>
@@ -6942,14 +7085,21 @@ export default function HODDashboard() {
             </div>
             <div className="flex items-center gap-2">
               {(() => {
-                const semMinDate = semesterConfigs.reduce((min, cfg) => {
-                  if (!cfg.startDate) return min;
-                  return !min || cfg.startDate < min ? cfg.startDate : min;
+                const relevantCfgs = semesterConfigs.filter(cfg => !hodProgramme || !cfg.programme || formatProgrammeKey(cfg.programme) === formatProgrammeKey(hodProgramme));
+                const semMinDate = relevantCfgs.reduce((min, cfg) => {
+                  const attStart = cfg.attendanceStartDate || cfg.startDate;
+                  return !attStart ? min : (!min || attStart < min ? attStart : min);
                 }, null);
+                const semMaxDate = relevantCfgs.reduce((max, cfg) => {
+                  const attEnd = cfg.attendanceEndDate || cfg.endDate;
+                  return !attEnd ? max : (!max || attEnd > max ? attEnd : max);
+                }, null);
+                const todayStr = formatDateKey(new Date());
+                const effectiveMax = semMaxDate && semMaxDate < todayStr ? semMaxDate : todayStr;
                 return (
                   <input type="date" value={attendanceDate} onChange={e => setAttendanceDate(e.target.value)}
                     min={semMinDate || undefined}
-                    max={new Date().toISOString().split('T')[0]}
+                    max={effectiveMax}
                     className="px-2.5 py-1.5 text-xs font-semibold text-white bg-white/15 border border-white/20 rounded-lg focus:outline-none focus:ring-2 focus:ring-white/40 [color-scheme:dark]" />
                 );
               })()}
@@ -7305,9 +7455,9 @@ export default function HODDashboard() {
                         </td>
                         <td className="px-3 py-2.5 text-center">
                           <span className={`px-2 py-0.5 text-[10px] font-extrabold rounded-full ${st.status === 'PASSED' ? 'bg-emerald-100 text-emerald-700'
-                              : st.status === 'FAILED' ? 'bg-rose-100 text-rose-700'
-                                : st.status === 'ABSENT' ? 'bg-rose-100 text-rose-700'
-                                  : 'bg-zinc-100 text-zinc-500'
+                            : st.status === 'FAILED' ? 'bg-rose-100 text-rose-700'
+                              : st.status === 'ABSENT' ? 'bg-rose-100 text-rose-700'
+                                : 'bg-zinc-100 text-zinc-500'
                             }`}>{st.status}</span>
                         </td>
                       </tr>
@@ -7426,6 +7576,15 @@ export default function HODDashboard() {
             </div>
           )}
         </div>
+
+        {/* ═══ Student Course Feedback Surveys (Create 1-Time + View Subject-wise Anonymous Data) ═══ */}
+        <FeedbackSurveyManager
+          canCreate={true}
+          canViewResponses={true}
+          defaultProgramme={hodProgramme || ""}
+          defaultDepartment={hodDepartment || ""}
+          roleLabel="HOD"
+        />
       </div>
 
       {/* ═══ Attendance Detail Modal ═══ */}
@@ -7708,8 +7867,19 @@ export default function HODDashboard() {
                                         programme: s.programme || "PG",
                                         batch: s.batch
                                       },
-                                      _joiningAY: { ...secJoiningAY, [s.reg]: s.batch || "" },
-                                      _joiningDate: { ...secJoiningDate, [s.reg]: todayStr }
+                                      // Ensure Academic Year is ALWAYS a 1-year academic year (e.g. "2026-2027"), NEVER a 4-year batch span like "2026-2030"
+                                      _joiningAY: (() => {
+                                        let resolvedAY = s.academicYear || s.raw?.academicYear || "";
+                                        if (!resolvedAY || (resolvedAY.includes("-") && Math.abs(parseInt(resolvedAY.split("-")[1], 10) - parseInt(resolvedAY.split("-")[0], 10)) > 1)) {
+                                          const startYearMatch = String(s.batch || resolvedAY).match(/\b(19\d{2}|20\d{2})\b/);
+                                          if (startYearMatch) {
+                                            const startYr = parseInt(startYearMatch[1], 10);
+                                            resolvedAY = `${startYr}-${startYr + 1}`;
+                                          }
+                                        }
+                                        return { ...secJoiningAY, [s.reg]: resolvedAY || "" };
+                                      })(),
+                                      _joiningDate: { ...secJoiningDate, [s.reg]: s.raw?.admissionDate || s.raw?.enquiryDate || todayStr }
                                     }, { merge: true });
 
                                     // 5) Write to student_index for dual-ID lookup
@@ -8565,8 +8735,8 @@ export default function HODDashboard() {
                                   <div className="flex items-center justify-center">
                                     <div
                                       className={`w-5 h-5 rounded border-2 flex items-center justify-center transition-all ${isSelected
-                                          ? "bg-[#1c355e] border-[#1c355e] text-white shadow-xs"
-                                          : "border-zinc-400 bg-white hover:border-[#1c355e]"
+                                        ? "bg-[#1c355e] border-[#1c355e] text-white shadow-xs"
+                                        : "border-zinc-400 bg-white hover:border-[#1c355e]"
                                         }`}
                                     >
                                       {isSelected && <Check size={13} className="stroke-[3]" />}

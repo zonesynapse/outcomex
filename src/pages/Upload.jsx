@@ -135,6 +135,16 @@ export default function Upload() {
       return;
     }
 
+    // Guard against adding the same subject code multiple times in the same semester
+    const codeClean = selectedCode.trim().toUpperCase();
+    const alreadyExists = (semestersData[sem] || []).some(
+      (s, i) => i !== index && (s.code || "").trim().toUpperCase() === codeClean
+    );
+    if (alreadyExists) {
+      alert(`Subject "${selectedCode}" is already present in Semester ${sem}. Duplicate subjects are not allowed.`);
+      return;
+    }
+
     const match = availableCourses.find(c => c.code === selectedCode);
     if (match) {
       setSemestersData(prev => {
@@ -240,15 +250,40 @@ export default function Upload() {
               const totalSems = syllabusDuration * 2;
               const fullSemesters = Object.fromEntries(
                 Array.from({ length: totalSems }, (_, i) => {
-                  const subjects = (data.semesters[i + 1] || [])
-                    .filter(sub => sub != null)
-                    .map(sub => ({
-                      ...sub,
-                      saved: true,
-                      isActive: sub.isActive !== undefined ? sub.isActive : true,
-                      isElective: sub.isElective !== undefined ? sub.isElective : false,
-                      isNonOBE: sub.isNonOBE !== undefined ? sub.isNonOBE : false
-                    }));
+                  const rawSubs = data.semesters[i + 1] || [];
+                  const seen = new Map();
+                  const subjects = [];
+                  (Array.isArray(rawSubs) ? rawSubs : []).filter(sub => sub != null).forEach(sub => {
+                    const c = (sub.code || "").trim().toUpperCase();
+                    if (!c) {
+                      subjects.push({
+                        ...sub,
+                        saved: true,
+                        isActive: sub.isActive !== undefined ? sub.isActive : true,
+                        isElective: sub.isElective !== undefined ? sub.isElective : false,
+                        isNonOBE: sub.isNonOBE !== undefined ? sub.isNonOBE : false
+                      });
+                      return;
+                    }
+                    if (!seen.has(c)) {
+                      const entry = {
+                        ...sub,
+                        saved: true,
+                        isActive: sub.isActive !== undefined ? sub.isActive : true,
+                        isElective: sub.isElective !== undefined ? sub.isElective : false,
+                        isNonOBE: sub.isNonOBE !== undefined ? sub.isNonOBE : false
+                      };
+                      seen.set(c, entry);
+                      subjects.push(entry);
+                    } else {
+                      // Deduplicate duplicate occurrences: preserve deactivation / non-OBE flags
+                      const existing = seen.get(c);
+                      if (sub.isActive === false) existing.isActive = false;
+                      if (sub.isNonOBE === true) existing.isNonOBE = true;
+                      if (!existing.name && sub.name) existing.name = sub.name;
+                      if (!existing.credits && sub.credits) existing.credits = sub.credits;
+                    }
+                  });
                   return [i + 1, subjects];
                 })
               );
@@ -404,8 +439,16 @@ export default function Upload() {
 
   const toggleSubjectStatus = (sem, index) => {
     setSemestersData(prev => {
-      const updatedSem = [...prev[sem]];
-      updatedSem[index] = { ...updatedSem[index], isActive: !updatedSem[index].isActive };
+      const targetSub = prev[sem]?.[index];
+      if (!targetSub) return prev;
+      const targetCode = (targetSub.code || "").trim().toUpperCase();
+      const newActive = !targetSub.isActive;
+      const updatedSem = prev[sem].map((s, i) => {
+        if (i === index || (targetCode && (s.code || "").trim().toUpperCase() === targetCode)) {
+          return { ...s, isActive: newActive };
+        }
+        return s;
+      });
       return { ...prev, [sem]: updatedSem };
     });
   };
@@ -584,6 +627,36 @@ export default function Upload() {
         const existingSnapshot = await getDoc(syllabusRef); // Use getDoc for Firestore
         const existingData = existingSnapshot.exists() ? existingSnapshot.data() : null; // Use .data() for Firestore documents
         
+        // Clean and deduplicate each semester's subjects by subject code before saving
+        const cleanedSemesters = {};
+        Object.entries(semestersData || {}).forEach(([semNum, subs]) => {
+          if (!Array.isArray(subs)) {
+            cleanedSemesters[semNum] = subs;
+            return;
+          }
+          const seen = new Map();
+          const cleanSubs = [];
+          subs.filter(Boolean).forEach(sub => {
+            const c = (sub.code || "").trim().toUpperCase();
+            if (!c) {
+              cleanSubs.push(sub);
+              return;
+            }
+            if (!seen.has(c)) {
+              const entry = { ...sub };
+              seen.set(c, entry);
+              cleanSubs.push(entry);
+            } else {
+              const existing = seen.get(c);
+              if (sub.isActive === false) existing.isActive = false;
+              if (sub.isNonOBE === true) existing.isNonOBE = true;
+              if (!existing.name && sub.name) existing.name = sub.name;
+              if (!existing.credits && sub.credits) existing.credits = sub.credits;
+            }
+          });
+          cleanedSemesters[semNum] = cleanSubs;
+        });
+
         await setDoc(syllabusRef, {
           programme: syllabusProgramme,
           department: deptVal,
@@ -591,10 +664,11 @@ export default function Upload() {
           academic_year: academicYear,
           file_name: file ? file.name : (existingData?.file_name || ""),
           file_url: downloadURL || (existingData?.file_url || ""),
-          semesters: semestersData,
+          semesters: cleanedSemesters,
           uploaded_at: existingData?.uploaded_at || new Date().toISOString(),
           updated_at: new Date().toISOString()
         });
+        setSemestersData(cleanedSemesters);
 
         setSuccessMessage(isUpdating ? "Syllabus updated successfully!" : "Syllabus data saved successfully!");
         setShowSuccess(true);

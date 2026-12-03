@@ -17,12 +17,56 @@ import { getEmbeddableDocumentUrl } from "../../utils/documentEmbedUtils";
 import DocumentEmbedViewer from "../../components/DocumentEmbedViewer";
 import MathTemplateToolbar from "../../components/MathTemplateToolbar";
 import AppointmentOrderCopyModal from "../../components/AppointmentOrderCopyModal";
+import { typesetMath } from "../../utils/mathJaxUtils";
 import {
   DEFAULT_PERMITTED_MATERIALS,
   hasAnyPermittedMaterial,
   formatPermittedMaterialsNotice,
   getPermittedMaterialsList
 } from "../../utils/permittedMaterialsUtils";
+
+// Clean question HTML to ensure formulas stay strictly inline with text on a single line
+const cleanQuestionMathHtml = (html) => {
+  if (!html) return "";
+  let str = String(html);
+
+  // 1. Convert display math delimiters \[...\] and $$...$$ into inline math \(...\) so equations never break into a new line
+  str = str.replace(/\\\[([\s\S]*?)\\\]/g, '\\($1\\)');
+  str = str.replace(/\$\$([\s\S]*?)\$\$/g, '\\($1\\)');
+
+  // 2. Remove accidental paragraph breaks that CKEditor creates around math spans
+  str = str.replace(/<\/p>\s*<p[^>]*>(?=\s*(?:<span[^>]*class=["']math-tex["']|\\\(|,|\.|\b(and|or|let|where|find|with|if|then|for|is|are|the|a|an)\b))/gi, ' ');
+  str = str.replace(/(?:<\/span>|\\\))\s*<\/p>\s*<p[^>]*>/gi, ' ');
+
+  // 3. Clean unnecessary <br> tags right before/after math formulas
+  str = str.replace(/<br\s*\/?>\s*(?=<span[^>]*class=["']math-tex["']|\\\()/gi, ' ');
+  str = str.replace(/(?:<\/span>|\\\))\s*<br\s*\/?>\s*(?=[a-z0-9,.\)\(])/gi, ' ');
+
+  return str;
+};
+
+// Memoized Question Math HTML Viewer with MathJax automatic typesetting and single-line inline flow
+const QuestionMathViewer = React.memo(
+  function QuestionMathViewer({ html, className = "" }) {
+    const containerRef = useRef(null);
+    const cleanedHtml = useMemo(() => cleanQuestionMathHtml(html), [html]);
+
+    useEffect(() => {
+      if (containerRef.current) {
+        typesetMath(containerRef.current);
+      }
+    }, [cleanedHtml]);
+
+    return (
+      <div
+        ref={containerRef}
+        className={`question-math-content inline ${className}`}
+        dangerouslySetInnerHTML={{ __html: cleanedHtml }}
+      />
+    );
+  },
+  (prevProps, nextProps) => prevProps.html === nextProps.html && prevProps.className === nextProps.className
+);
 
 const ROMAN_LABELS = ["i)", "ii)", "iii)", "iv)", "v)", "vi)", "vii)", "viii)"];
 const getRomanLabel = (idx) => ROMAN_LABELS[idx] || `${idx + 1})`;
@@ -405,12 +449,16 @@ const syncAllCkEditorsToPaper = (paper, setKey) => {
   updated.sections?.forEach((sec, secIdx) => {
     sec.questions?.forEach((q, qIdx) => {
       // 1. Main Question Text
-      const mainId = `sec_${setKey}_${secIdx}_q_${qIdx}_main`;
-      if (window.CKEDITOR.instances[mainId]) {
-        try {
-          const liveData = window.CKEDITOR.instances[mainId].getData();
-          if (liveData !== undefined) q.text = liveData;
-        } catch (e) { }
+      if (q.isSplit) {
+        q.text = "";
+      } else {
+        const mainId = `sec_${setKey}_${secIdx}_q_${qIdx}_main`;
+        if (window.CKEDITOR.instances[mainId]) {
+          try {
+            const liveData = window.CKEDITOR.instances[mainId].getData();
+            if (liveData !== undefined) q.text = liveData;
+          } catch (e) { }
+        }
       }
 
       // 2. Sub-parts for Option A
@@ -427,12 +475,16 @@ const syncAllCkEditorsToPaper = (paper, setKey) => {
       }
 
       // 3. Option B Main Text
-      const optBMainId = `sec_${setKey}_${secIdx}_q_${qIdx}_optB_main`;
-      if (window.CKEDITOR.instances[optBMainId]) {
-        try {
-          const liveData = window.CKEDITOR.instances[optBMainId].getData();
-          if (liveData !== undefined) q.optionB = liveData;
-        } catch (e) { }
+      if (q.isSplitOptionB) {
+        q.optionB = "";
+      } else {
+        const optBMainId = `sec_${setKey}_${secIdx}_q_${qIdx}_optB_main`;
+        if (window.CKEDITOR.instances[optBMainId]) {
+          try {
+            const liveData = window.CKEDITOR.instances[optBMainId].getData();
+            if (liveData !== undefined) q.optionB = liveData;
+          } catch (e) { }
+        }
       }
 
       // 4. Option B Sub-parts
@@ -1479,6 +1531,21 @@ export default function ExternalSetterWorkbench() {
     }
   }, [isSubmitted, viewState]);
 
+  // Automatic MathJax typesetting on preview mode, active set switch, or submitted paper views
+  useEffect(() => {
+    if (viewState === "preview" || submittedSuccess || assignment?.status === "submitted") {
+      typesetMath();
+      const t1 = setTimeout(() => typesetMath(), 150);
+      const t2 = setTimeout(() => typesetMath(), 400);
+      const t3 = setTimeout(() => typesetMath(), 900);
+      return () => {
+        clearTimeout(t1);
+        clearTimeout(t2);
+        clearTimeout(t3);
+      };
+    }
+  }, [viewState, activeSet, currentQp, qpData, qpDataB, submittedSuccess, assignment?.status]);
+
   // 2. Fetch Syllabus for Assigned Subject dynamically from Firestore
   useEffect(() => {
     if (!assignment?.subjectCode) return;
@@ -2079,15 +2146,21 @@ export default function ExternalSetterWorkbench() {
 
       if (!isOptB) {
         q.isSplit = shouldSplit;
-        if (shouldSplit && (!q.subParts || q.subParts.length === 0)) {
-          q.subCount = 2;
-          q.subParts = createDefaultSubParts(2, totalMarks);
+        if (shouldSplit) {
+          q.text = "";
+          if (!q.subParts || q.subParts.length === 0) {
+            q.subCount = 2;
+            q.subParts = createDefaultSubParts(2, totalMarks);
+          }
         }
       } else {
         q.isSplitOptionB = shouldSplit;
-        if (shouldSplit && (!q.subPartsOptionB || q.subPartsOptionB.length === 0)) {
-          q.subCountOptionB = 2;
-          q.subPartsOptionB = createDefaultSubParts(2, totalMarks);
+        if (shouldSplit) {
+          q.optionB = "";
+          if (!q.subPartsOptionB || q.subPartsOptionB.length === 0) {
+            q.subCountOptionB = 2;
+            q.subPartsOptionB = createDefaultSubParts(2, totalMarks);
+          }
         }
       }
       return updated;
@@ -2926,7 +2999,7 @@ export default function ExternalSetterWorkbench() {
         setTimeout(() => {
           try {
             document.body.removeChild(iframe);
-          } catch (e) {}
+          } catch (e) { }
         }, 3000);
       }
     }, 250);
@@ -3010,9 +3083,9 @@ export default function ExternalSetterWorkbench() {
                                 <div key={sIdx} className="flex items-start justify-between gap-2">
                                   <div className="flex items-start gap-2 flex-1 min-w-0">
                                     <span className="font-bold font-sans text-xs w-6 shrink-0">{sub.label || getRomanLabel(sIdx)}</span>
-                                    <div
+                                    <QuestionMathViewer
+                                      html={sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)`}
                                       className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif flex-1"
-                                      dangerouslySetInnerHTML={{ __html: sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)` }}
                                     />
                                   </div>
                                   <span className="font-sans font-bold text-xs text-zinc-900 shrink-0 ml-2">
@@ -3022,23 +3095,21 @@ export default function ExternalSetterWorkbench() {
                               ))}
                             </div>
                           ) : (
-                            <div
+                            <QuestionMathViewer
+                              html={!isQuestionTextEmpty(q.text)
+                                ? q.text
+                                : "<span class='text-rose-600 font-sans font-bold bg-rose-50 px-2 py-0.5 rounded border border-rose-300 text-xs'>[MISSING: Question text not entered - Please edit to fill]</span>"}
                               className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif"
-                              dangerouslySetInnerHTML={{
-                                __html: !isQuestionTextEmpty(q.text)
-                                  ? q.text
-                                  : "<span class='text-rose-600 font-sans font-bold bg-rose-50 px-2 py-0.5 rounded border border-rose-300 text-xs'>[MISSING: Question text not entered - Please edit to fill]</span>"
-                              }}
                             />
                           )}
                         </td>
-                        <td className="border border-black p-2 text-center font-sans font-bold align-middle">
+                        <td className="border border-black p-2 text-center font-sans font-bold align-top">
                           {q.marks || 2}
                         </td>
-                        <td className="border border-black p-2 text-center font-bold font-sans align-middle whitespace-nowrap">
+                        <td className="border border-black p-2 text-center font-bold font-sans align-top whitespace-nowrap">
                           {q.blooms || "K1"}
                         </td>
-                        <td className="border border-black p-2 text-center font-bold font-sans align-middle whitespace-nowrap">
+                        <td className="border border-black p-2 text-center font-bold font-sans align-top whitespace-nowrap">
                           {q.co || "CO1"}
                         </td>
                       </tr>
@@ -3059,9 +3130,9 @@ export default function ExternalSetterWorkbench() {
                                 <div key={sIdx} className="flex items-start justify-between gap-2">
                                   <div className="flex items-start gap-2 flex-1 min-w-0">
                                     <span className="font-bold font-sans text-xs w-6 shrink-0">{sub.label || getRomanLabel(sIdx)}</span>
-                                    <div
+                                    <QuestionMathViewer
+                                      html={sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)`}
                                       className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif flex-1"
-                                      dangerouslySetInnerHTML={{ __html: sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)` }}
                                     />
                                   </div>
                                   <span className="font-sans font-bold text-xs text-zinc-900 shrink-0 ml-2">
@@ -3071,19 +3142,19 @@ export default function ExternalSetterWorkbench() {
                               ))}
                             </div>
                           ) : (
-                            <div
+                            <QuestionMathViewer
+                              html={q.text || "(Question text pending)"}
                               className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif"
-                              dangerouslySetInnerHTML={{ __html: q.text || "(Question text pending)" }}
                             />
                           )}
                         </td>
-                        <td className="border border-black p-2 text-center font-sans font-bold align-middle">
+                        <td className="border border-black p-2 text-center font-sans font-bold align-top">
                           {q.marks || 16}
                         </td>
-                        <td className="border border-black p-2 text-center font-bold font-sans align-middle whitespace-nowrap">
+                        <td className="border border-black p-2 text-center font-bold font-sans align-top whitespace-nowrap">
                           {q.blooms || "K1"}
                         </td>
-                        <td className="border border-black p-2 text-center font-bold font-sans align-middle whitespace-nowrap">
+                        <td className="border border-black p-2 text-center font-bold font-sans align-top whitespace-nowrap">
                           {q.co || "CO1"}
                         </td>
                       </tr>
@@ -3100,49 +3171,52 @@ export default function ExternalSetterWorkbench() {
                       </tr>
 
                       {/* Option B Row */}
-                      <tr className="border-b border-black">
-                        <td className="border border-black p-2 text-center font-bold font-sans align-top whitespace-nowrap">
-                          {q.qNo}(b)
-                        </td>
-                        <td className="border border-black p-2.5 align-top">
-                          {q.isSplitOptionB && q.subPartsOptionB?.length > 0 ? (
-                            <div className="space-y-2 font-serif text-xs leading-relaxed">
-                              {q.subPartsOptionB.map((sub, sIdx) => (
-                                <div key={sIdx} className="flex items-start justify-between gap-2">
-                                  <div className="flex items-start gap-2 flex-1 min-w-0">
-                                    <span className="font-bold font-sans text-xs w-6 shrink-0">{sub.label || getRomanLabel(sIdx)}</span>
-                                    <div
-                                      className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif flex-1"
-                                      dangerouslySetInnerHTML={{ __html: sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)` }}
-                                    />
-                                  </div>
-                                  <span className="font-sans font-bold text-xs text-zinc-900 shrink-0 ml-2">
-                                    ({sub.marks})
-                                  </span>
+                      {(() => {
+                        const isLastEitherOr = qIdx === (sec.questions?.length || 0) - 1;
+                        return (
+                          <tr className="border-b border-black">
+                            <td className={`border border-black p-2 text-center font-bold font-sans align-top whitespace-nowrap ${!isLastEitherOr ? "pb-4" : ""}`}>
+                              {q.qNo}(b)
+                            </td>
+                            <td className={`border border-black p-2.5 align-top ${!isLastEitherOr ? "pb-4" : ""}`}>
+                              {q.isSplitOptionB && q.subPartsOptionB?.length > 0 ? (
+                                <div className="space-y-2 font-serif text-xs leading-relaxed">
+                                  {q.subPartsOptionB.map((sub, sIdx) => (
+                                    <div key={sIdx} className="flex items-start justify-between gap-2">
+                                      <div className="flex items-start gap-2 flex-1 min-w-0">
+                                        <span className="font-bold font-sans text-xs w-6 shrink-0">{sub.label || getRomanLabel(sIdx)}</span>
+                                        <QuestionMathViewer
+                                          html={sub.text || `(Sub-part ${sub.label || getRomanLabel(sIdx)} text pending)`}
+                                          className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif flex-1"
+                                        />
+                                      </div>
+                                      <span className="font-sans font-bold text-xs text-zinc-900 shrink-0 ml-2">
+                                        ({sub.marks})
+                                      </span>
+                                    </div>
+                                  ))}
                                 </div>
-                              ))}
-                            </div>
-                          ) : (
-                            <div
-                              className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif"
-                              dangerouslySetInnerHTML={{
-                                __html: !isQuestionTextEmpty(q.optionB)
-                                  ? q.optionB
-                                  : "<span class='text-rose-600 font-sans font-bold bg-rose-50 px-2 py-0.5 rounded border border-rose-300 text-xs'>[MISSING: Option (b) text not entered - Please edit to fill]</span>"
-                              }}
-                            />
-                          )}
-                        </td>
-                        <td className="border border-black p-2 text-center font-sans font-bold align-middle">
-                          {q.marks || 16}
-                        </td>
-                        <td className="border border-black p-2 text-center font-bold font-sans align-middle whitespace-nowrap">
-                          {q.blooms || "K1"}
-                        </td>
-                        <td className="border border-black p-2 text-center font-bold font-sans align-middle whitespace-nowrap">
-                          {q.co || "CO1"}
-                        </td>
-                      </tr>
+                              ) : (
+                                <QuestionMathViewer
+                                  html={!isQuestionTextEmpty(q.optionB)
+                                    ? q.optionB
+                                    : "<span class='text-rose-600 font-sans font-bold bg-rose-50 px-2 py-0.5 rounded border border-rose-300 text-xs'>[MISSING: Option (b) text not entered - Please edit to fill]</span>"}
+                                  className="prose prose-sm max-w-none text-zinc-900 leading-relaxed font-serif"
+                                />
+                              )}
+                            </td>
+                            <td className={`border border-black p-2 text-center font-sans font-bold align-top ${!isLastEitherOr ? "pb-4" : ""}`}>
+                              {q.marks || 16}
+                            </td>
+                            <td className={`border border-black p-2 text-center font-bold font-sans align-top whitespace-nowrap ${!isLastEitherOr ? "pb-4" : ""}`}>
+                              {q.blooms || "K1"}
+                            </td>
+                            <td className={`border border-black p-2 text-center font-bold font-sans align-top whitespace-nowrap ${!isLastEitherOr ? "pb-4" : ""}`}>
+                              {q.co || "CO1"}
+                            </td>
+                          </tr>
+                        );
+                      })()}
                     </Fragment>
                   );
                 })}
@@ -3150,6 +3224,11 @@ export default function ExternalSetterWorkbench() {
             </table>
           </div>
         ))}
+
+        {/* Ending Line indicating question paper end */}
+        <div className="text-center my-6 text-sm tracking-widest select-none font-bold text-zinc-800" style={{ fontFamily: "'Century Schoolbook', 'Times New Roman', serif" }}>
+          --------------------
+        </div>
 
         <div className="pt-8 border-t flex items-end justify-between text-xs font-sans text-zinc-600">
           <div>
@@ -3170,11 +3249,11 @@ export default function ExternalSetterWorkbench() {
   // RENDER: MAIN WORKBENCH (ORIGINAL 1ST COLOR PALETTE - CRISP LIGHT THEME)
   // -------------------------------------------------------------------------
   return (
-    <div 
+    <div
       className={`min-h-screen font-sans flex flex-col selection:bg-amber-400 selection:text-slate-950 ${isSubmitted
         ? "bg-gradient-to-br from-[#0c0852] via-[#120c7a] to-[#1c1488] justify-center items-center"
         : "bg-gradient-to-br from-[#f0f0fa] via-[#e8f0fe] to-[#BBDEFB] text-zinc-800 pb-12"
-      }`}
+        }`}
       style={!isSubmitted ? { zoom: 0.88 } : undefined}
     >
 
@@ -3347,8 +3426,8 @@ export default function ExternalSetterWorkbench() {
       {/* 3. MAIN WORKBENCH CONTENT */}
       {/* ========================================================================= */}
       <main className={`relative z-10 w-full transition-all ${isSubmitted
-          ? "flex flex-col items-center justify-center max-w-4xl mx-auto py-8 px-4"
-          : `py-3.5 space-y-3.5 flex-1 ${editorRefPanel && viewState === "editor" ? "px-2 sm:px-4 lg:px-6" : "px-4 sm:px-6"}`
+        ? "flex flex-col items-center justify-center max-w-4xl mx-auto py-8 px-4"
+        : `py-3.5 space-y-3.5 flex-1 ${editorRefPanel && viewState === "editor" ? "px-2 sm:px-4 lg:px-6" : "px-4 sm:px-6"}`
         } ${showClaimBillModal ? "print:hidden" : ""}`}>
 
         {!isSubmitted ? (
@@ -3695,13 +3774,12 @@ export default function ExternalSetterWorkbench() {
                             <button
                               type="button"
                               onClick={() => setEditorRefPanel(null)}
-                              className={`text-[11px] font-bold px-3 py-1.5 rounded-xl flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer border ${
-                                editorRefPanel === "guidelines"
-                                  ? "text-purple-950 bg-purple-50 hover:bg-purple-100 border-purple-300"
-                                  : editorRefPanel === "syllabus"
-                                    ? "text-[#120c7a] bg-blue-50 hover:bg-blue-100 border-blue-300"
-                                    : "text-amber-900 bg-amber-50 hover:bg-amber-100 border-amber-300"
-                              }`}
+                              className={`text-[11px] font-bold px-3 py-1.5 rounded-xl flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer border ${editorRefPanel === "guidelines"
+                                ? "text-purple-950 bg-purple-50 hover:bg-purple-100 border-purple-300"
+                                : editorRefPanel === "syllabus"
+                                  ? "text-[#120c7a] bg-blue-50 hover:bg-blue-100 border-blue-300"
+                                  : "text-amber-900 bg-amber-50 hover:bg-amber-100 border-amber-300"
+                                }`}
                               title="Click to hide reference panel for full-width editor"
                             >
                               <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
@@ -3891,11 +3969,10 @@ export default function ExternalSetterWorkbench() {
                                     </span>
                                   )}
                                 </h3>
-                                <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full border ${
-                                  permittedMaterials.enabled
-                                    ? "bg-purple-100 text-purple-900 border-purple-300"
-                                    : "bg-zinc-100 text-zinc-600 border-zinc-200"
-                                }`}>
+                                <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full border ${permittedMaterials.enabled
+                                  ? "bg-purple-100 text-purple-900 border-purple-300"
+                                  : "bg-zinc-100 text-zinc-600 border-zinc-200"
+                                  }`}>
                                   {permittedMaterials.enabled ? "Active for Exam Hall" : "Standard Exam"}
                                 </span>
                               </div>
@@ -3909,21 +3986,18 @@ export default function ExternalSetterWorkbench() {
                           <button
                             type="button"
                             onClick={() => handleUpdatePermittedMaterials({ enabled: !permittedMaterials.enabled })}
-                            className={`flex items-center gap-3 px-3.5 py-2 rounded-xl border text-xs font-bold transition-all cursor-pointer self-start sm:self-auto select-none ${
-                              permittedMaterials.enabled
-                                ? "bg-[#120c7a] text-white border-[#120c7a] shadow-xs"
-                                : "bg-white text-zinc-700 border-zinc-300 hover:border-indigo-300 hover:bg-indigo-50/40"
-                            }`}
+                            className={`flex items-center gap-3 px-3.5 py-2 rounded-xl border text-xs font-bold transition-all cursor-pointer self-start sm:self-auto select-none ${permittedMaterials.enabled
+                              ? "bg-[#120c7a] text-white border-[#120c7a] shadow-xs"
+                              : "bg-white text-zinc-700 border-zinc-300 hover:border-indigo-300 hover:bg-indigo-50/40"
+                              }`}
                           >
                             <span className="font-extrabold tracking-wide">
                               {permittedMaterials.enabled ? "Provide Permitted Materials" : "Provide Permitted Materials"}
                             </span>
-                            <div className={`w-8 h-4 rounded-full p-0.5 transition-colors ${
-                              permittedMaterials.enabled ? "bg-white/30" : "bg-zinc-300"
-                            }`}>
-                              <div className={`w-3 h-3 rounded-full bg-white transition-transform ${
-                                permittedMaterials.enabled ? "translate-x-4" : "translate-x-0"
-                              }`} />
+                            <div className={`w-8 h-4 rounded-full p-0.5 transition-colors ${permittedMaterials.enabled ? "bg-white/30" : "bg-zinc-300"
+                              }`}>
+                              <div className={`w-3 h-3 rounded-full bg-white transition-transform ${permittedMaterials.enabled ? "translate-x-4" : "translate-x-0"
+                                }`} />
                             </div>
                           </button>
                         </div>
@@ -3943,11 +4017,10 @@ export default function ExternalSetterWorkbench() {
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
 
                               {/* 1. Tables */}
-                              <div className={`rounded-xl border transition-all ${
-                                permittedMaterials.tables?.allowed
-                                  ? "bg-white border-blue-400 ring-2 ring-blue-100 shadow-xs p-3.5 space-y-3"
-                                  : "bg-white border-zinc-200 hover:border-blue-300 hover:bg-blue-50/20 p-2.5"
-                              }`}>
+                              <div className={`rounded-xl border transition-all ${permittedMaterials.tables?.allowed
+                                ? "bg-white border-blue-400 ring-2 ring-blue-100 shadow-xs p-3.5 space-y-3"
+                                : "bg-white border-zinc-200 hover:border-blue-300 hover:bg-blue-50/20 p-2.5"
+                                }`}>
                                 <div
                                   onClick={() => {
                                     const nextAllowed = !permittedMaterials.tables?.allowed;
@@ -3965,7 +4038,7 @@ export default function ExternalSetterWorkbench() {
                                     <input
                                       type="checkbox"
                                       checked={Boolean(permittedMaterials.tables?.allowed)}
-                                      onChange={() => {}} // handled by parent div click
+                                      onChange={() => { }} // handled by parent div click
                                       className="h-4 w-4 rounded text-blue-600 border-zinc-300 focus:ring-blue-500 cursor-pointer pointer-events-none shrink-0"
                                     />
                                     <div className="w-7 h-7 rounded-lg bg-blue-100 text-blue-800 flex items-center justify-center shrink-0">
@@ -3982,11 +4055,10 @@ export default function ExternalSetterWorkbench() {
                                       )}
                                     </div>
                                   </div>
-                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${
-                                    permittedMaterials.tables?.allowed
-                                      ? "bg-blue-50 text-blue-700 border-blue-200"
-                                      : "bg-zinc-100 text-zinc-500 border-zinc-200"
-                                  }`}>
+                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${permittedMaterials.tables?.allowed
+                                    ? "bg-blue-50 text-blue-700 border-blue-200"
+                                    : "bg-zinc-100 text-zinc-500 border-zinc-200"
+                                    }`}>
                                     {permittedMaterials.tables?.allowed ? "Allowed ✓" : "+ Allow"}
                                   </span>
                                 </div>
@@ -4027,11 +4099,10 @@ export default function ExternalSetterWorkbench() {
                               </div>
 
                               {/* 2. Charts */}
-                              <div className={`rounded-xl border transition-all ${
-                                permittedMaterials.charts?.allowed
-                                  ? "bg-white border-cyan-400 ring-2 ring-cyan-100 shadow-xs p-3.5 space-y-3"
-                                  : "bg-white border-zinc-200 hover:border-cyan-300 hover:bg-cyan-50/20 p-2.5"
-                              }`}>
+                              <div className={`rounded-xl border transition-all ${permittedMaterials.charts?.allowed
+                                ? "bg-white border-cyan-400 ring-2 ring-cyan-100 shadow-xs p-3.5 space-y-3"
+                                : "bg-white border-zinc-200 hover:border-cyan-300 hover:bg-cyan-50/20 p-2.5"
+                                }`}>
                                 <div
                                   onClick={() => {
                                     const nextAllowed = !permittedMaterials.charts?.allowed;
@@ -4049,7 +4120,7 @@ export default function ExternalSetterWorkbench() {
                                     <input
                                       type="checkbox"
                                       checked={Boolean(permittedMaterials.charts?.allowed)}
-                                      onChange={() => {}}
+                                      onChange={() => { }}
                                       className="h-4 w-4 rounded text-cyan-600 border-zinc-300 focus:ring-cyan-500 cursor-pointer pointer-events-none shrink-0"
                                     />
                                     <div className="w-7 h-7 rounded-lg bg-cyan-100 text-cyan-800 flex items-center justify-center shrink-0">
@@ -4066,11 +4137,10 @@ export default function ExternalSetterWorkbench() {
                                       )}
                                     </div>
                                   </div>
-                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${
-                                    permittedMaterials.charts?.allowed
-                                      ? "bg-cyan-50 text-cyan-700 border-cyan-200"
-                                      : "bg-zinc-100 text-zinc-500 border-zinc-200"
-                                  }`}>
+                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${permittedMaterials.charts?.allowed
+                                    ? "bg-cyan-50 text-cyan-700 border-cyan-200"
+                                    : "bg-zinc-100 text-zinc-500 border-zinc-200"
+                                    }`}>
                                     {permittedMaterials.charts?.allowed ? "Allowed ✓" : "+ Allow"}
                                   </span>
                                 </div>
@@ -4111,11 +4181,10 @@ export default function ExternalSetterWorkbench() {
                               </div>
 
                               {/* 3. Data Books */}
-                              <div className={`rounded-xl border transition-all ${
-                                permittedMaterials.dataBooks?.allowed
-                                  ? "bg-white border-purple-400 ring-2 ring-purple-100 shadow-xs p-3.5 space-y-3"
-                                  : "bg-white border-zinc-200 hover:border-purple-300 hover:bg-purple-50/20 p-2.5"
-                              }`}>
+                              <div className={`rounded-xl border transition-all ${permittedMaterials.dataBooks?.allowed
+                                ? "bg-white border-purple-400 ring-2 ring-purple-100 shadow-xs p-3.5 space-y-3"
+                                : "bg-white border-zinc-200 hover:border-purple-300 hover:bg-purple-50/20 p-2.5"
+                                }`}>
                                 <div
                                   onClick={() => {
                                     const nextAllowed = !permittedMaterials.dataBooks?.allowed;
@@ -4133,7 +4202,7 @@ export default function ExternalSetterWorkbench() {
                                     <input
                                       type="checkbox"
                                       checked={Boolean(permittedMaterials.dataBooks?.allowed)}
-                                      onChange={() => {}}
+                                      onChange={() => { }}
                                       className="h-4 w-4 rounded text-purple-600 border-zinc-300 focus:ring-purple-500 cursor-pointer pointer-events-none shrink-0"
                                     />
                                     <div className="w-7 h-7 rounded-lg bg-purple-100 text-purple-800 flex items-center justify-center shrink-0">
@@ -4150,11 +4219,10 @@ export default function ExternalSetterWorkbench() {
                                       )}
                                     </div>
                                   </div>
-                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${
-                                    permittedMaterials.dataBooks?.allowed
-                                      ? "bg-purple-50 text-purple-700 border-purple-200"
-                                      : "bg-zinc-100 text-zinc-500 border-zinc-200"
-                                  }`}>
+                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${permittedMaterials.dataBooks?.allowed
+                                    ? "bg-purple-50 text-purple-700 border-purple-200"
+                                    : "bg-zinc-100 text-zinc-500 border-zinc-200"
+                                    }`}>
                                     {permittedMaterials.dataBooks?.allowed ? "Allowed ✓" : "+ Allow"}
                                   </span>
                                 </div>
@@ -4195,11 +4263,10 @@ export default function ExternalSetterWorkbench() {
                               </div>
 
                               {/* 4. Drawing Sheets */}
-                              <div className={`rounded-xl border transition-all ${
-                                permittedMaterials.drawingSheets?.allowed
-                                  ? "bg-white border-amber-400 ring-2 ring-amber-100 shadow-xs p-3.5 space-y-3"
-                                  : "bg-white border-zinc-200 hover:border-amber-300 hover:bg-amber-50/20 p-2.5"
-                              }`}>
+                              <div className={`rounded-xl border transition-all ${permittedMaterials.drawingSheets?.allowed
+                                ? "bg-white border-amber-400 ring-2 ring-amber-100 shadow-xs p-3.5 space-y-3"
+                                : "bg-white border-zinc-200 hover:border-amber-300 hover:bg-amber-50/20 p-2.5"
+                                }`}>
                                 <div
                                   onClick={() => {
                                     const nextAllowed = !permittedMaterials.drawingSheets?.allowed;
@@ -4219,7 +4286,7 @@ export default function ExternalSetterWorkbench() {
                                     <input
                                       type="checkbox"
                                       checked={Boolean(permittedMaterials.drawingSheets?.allowed)}
-                                      onChange={() => {}}
+                                      onChange={() => { }}
                                       className="h-4 w-4 rounded text-amber-600 border-zinc-300 focus:ring-amber-500 cursor-pointer pointer-events-none shrink-0"
                                     />
                                     <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
@@ -4236,11 +4303,10 @@ export default function ExternalSetterWorkbench() {
                                       )}
                                     </div>
                                   </div>
-                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${
-                                    permittedMaterials.drawingSheets?.allowed
-                                      ? "bg-amber-50 text-amber-800 border-amber-300"
-                                      : "bg-zinc-100 text-zinc-500 border-zinc-200"
-                                  }`}>
+                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${permittedMaterials.drawingSheets?.allowed
+                                    ? "bg-amber-50 text-amber-800 border-amber-300"
+                                    : "bg-zinc-100 text-zinc-500 border-zinc-200"
+                                    }`}>
                                     {permittedMaterials.drawingSheets?.allowed
                                       ? `${permittedMaterials.drawingSheets.sheetSize || "A3"} (${permittedMaterials.drawingSheets.sheetCount || 1} No.)`
                                       : "+ Allow"}
@@ -4303,11 +4369,10 @@ export default function ExternalSetterWorkbench() {
                               </div>
 
                               {/* 5. Graph Paper */}
-                              <div className={`rounded-xl border transition-all ${
-                                permittedMaterials.graphSheets?.allowed
-                                  ? "bg-white border-emerald-400 ring-2 ring-emerald-100 shadow-xs p-3.5 space-y-3"
-                                  : "bg-white border-zinc-200 hover:border-emerald-300 hover:bg-emerald-50/20 p-2.5"
-                              }`}>
+                              <div className={`rounded-xl border transition-all ${permittedMaterials.graphSheets?.allowed
+                                ? "bg-white border-emerald-400 ring-2 ring-emerald-100 shadow-xs p-3.5 space-y-3"
+                                : "bg-white border-zinc-200 hover:border-emerald-300 hover:bg-emerald-50/20 p-2.5"
+                                }`}>
                                 <div
                                   onClick={() => {
                                     const nextAllowed = !permittedMaterials.graphSheets?.allowed;
@@ -4327,7 +4392,7 @@ export default function ExternalSetterWorkbench() {
                                     <input
                                       type="checkbox"
                                       checked={Boolean(permittedMaterials.graphSheets?.allowed)}
-                                      onChange={() => {}}
+                                      onChange={() => { }}
                                       className="h-4 w-4 rounded text-emerald-600 border-zinc-300 focus:ring-emerald-500 cursor-pointer pointer-events-none shrink-0"
                                     />
                                     <div className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-800 flex items-center justify-center shrink-0">
@@ -4344,11 +4409,10 @@ export default function ExternalSetterWorkbench() {
                                       )}
                                     </div>
                                   </div>
-                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${
-                                    permittedMaterials.graphSheets?.allowed
-                                      ? "bg-emerald-50 text-emerald-800 border-emerald-300"
-                                      : "bg-zinc-100 text-zinc-500 border-zinc-200"
-                                  }`}>
+                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${permittedMaterials.graphSheets?.allowed
+                                    ? "bg-emerald-50 text-emerald-800 border-emerald-300"
+                                    : "bg-zinc-100 text-zinc-500 border-zinc-200"
+                                    }`}>
                                     {permittedMaterials.graphSheets?.allowed
                                       ? `${permittedMaterials.graphSheets.graphType?.replace("Graph Sheet", "").trim() || "Graph"} (${permittedMaterials.graphSheets.sheetCount || 1} No.)`
                                       : "+ Allow"}
@@ -4413,11 +4477,10 @@ export default function ExternalSetterWorkbench() {
                               </div>
 
                               {/* 6. Code Books */}
-                              <div className={`rounded-xl border transition-all ${
-                                permittedMaterials.codeBooks?.allowed
-                                  ? "bg-white border-indigo-400 ring-2 ring-indigo-100 shadow-xs p-3.5 space-y-3"
-                                  : "bg-white border-zinc-200 hover:border-indigo-300 hover:bg-indigo-50/20 p-2.5"
-                              }`}>
+                              <div className={`rounded-xl border transition-all ${permittedMaterials.codeBooks?.allowed
+                                ? "bg-white border-indigo-400 ring-2 ring-indigo-100 shadow-xs p-3.5 space-y-3"
+                                : "bg-white border-zinc-200 hover:border-indigo-300 hover:bg-indigo-50/20 p-2.5"
+                                }`}>
                                 <div
                                   onClick={() => {
                                     const nextAllowed = !permittedMaterials.codeBooks?.allowed;
@@ -4435,7 +4498,7 @@ export default function ExternalSetterWorkbench() {
                                     <input
                                       type="checkbox"
                                       checked={Boolean(permittedMaterials.codeBooks?.allowed)}
-                                      onChange={() => {}}
+                                      onChange={() => { }}
                                       className="h-4 w-4 rounded text-indigo-600 border-zinc-300 focus:ring-indigo-500 cursor-pointer pointer-events-none shrink-0"
                                     />
                                     <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-800 flex items-center justify-center shrink-0">
@@ -4452,11 +4515,10 @@ export default function ExternalSetterWorkbench() {
                                       )}
                                     </div>
                                   </div>
-                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${
-                                    permittedMaterials.codeBooks?.allowed
-                                      ? "bg-indigo-50 text-indigo-700 border-indigo-200"
-                                      : "bg-zinc-100 text-zinc-500 border-zinc-200"
-                                  }`}>
+                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ml-2 ${permittedMaterials.codeBooks?.allowed
+                                    ? "bg-indigo-50 text-indigo-700 border-indigo-200"
+                                    : "bg-zinc-100 text-zinc-500 border-zinc-200"
+                                    }`}>
                                     {permittedMaterials.codeBooks?.allowed ? "Allowed ✓" : "+ Allow"}
                                   </span>
                                 </div>
@@ -5031,25 +5093,23 @@ export default function ExternalSetterWorkbench() {
                         </div>
 
                         {/* Course / Reference Badge */}
-                        <div className={`p-2.5 px-3 border rounded-xl text-xs font-bold flex items-center justify-between shrink-0 ${
-                          editorRefPanel === "guidelines"
-                            ? "bg-purple-50/80 border-purple-200 text-purple-950"
-                            : editorRefPanel === "syllabus"
-                              ? "bg-blue-50/80 border-blue-200 text-[#120c7a]"
-                              : "bg-amber-50/80 border-amber-200 text-amber-950"
-                        }`}>
+                        <div className={`p-2.5 px-3 border rounded-xl text-xs font-bold flex items-center justify-between shrink-0 ${editorRefPanel === "guidelines"
+                          ? "bg-purple-50/80 border-purple-200 text-purple-950"
+                          : editorRefPanel === "syllabus"
+                            ? "bg-blue-50/80 border-blue-200 text-[#120c7a]"
+                            : "bg-amber-50/80 border-amber-200 text-amber-950"
+                          }`}>
                           <span className="truncate">
                             {editorRefPanel === "guidelines"
                               ? `${effectiveExamSession} - Official Question Setting Guidelines`
                               : `${assignment?.subjectCode} - ${assignment?.subjectTitle}`}
                           </span>
-                          <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded uppercase tracking-wider shrink-0 ${
-                            editorRefPanel === "guidelines"
-                              ? "bg-purple-200 text-purple-950"
-                              : editorRefPanel === "syllabus"
-                                ? "bg-blue-200 text-blue-950"
-                                : "bg-amber-200 text-amber-950"
-                          }`}>
+                          <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded uppercase tracking-wider shrink-0 ${editorRefPanel === "guidelines"
+                            ? "bg-purple-200 text-purple-950"
+                            : editorRefPanel === "syllabus"
+                              ? "bg-blue-200 text-blue-950"
+                              : "bg-amber-200 text-amber-950"
+                            }`}>
                             {editorRefPanel === "guidelines" ? "Official Guidelines" : editorRefPanel === "syllabus" ? "Syllabus" : "Official QB"}
                           </span>
                         </div>

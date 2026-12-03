@@ -2,7 +2,13 @@
 
 import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, OAuthProvider } from "firebase/auth";
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from "firebase/firestore";
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  memoryLocalCache,
+  type Firestore
+} from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 import { getFunctions, connectFunctionsEmulator } from "firebase/functions";
 
@@ -26,13 +32,36 @@ if (!firebaseConfig.apiKey) {
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
 
-// Enable IndexedDB persistent local caching for instant sub-10ms reads across tabs
-export const db = initializeFirestore(app, {
-  experimentalAutoDetectLongPolling: true,
-  localCache: persistentLocalCache({
-    tabManager: persistentMultipleTabManager()
-  })
-});
+// Initialize Firestore with resilient persistent local caching & graceful memory fallback
+let firestoreInstance: Firestore;
+try {
+  firestoreInstance = initializeFirestore(app, {
+    experimentalAutoDetectLongPolling: true,
+    localCache: persistentLocalCache({
+      tabManager: persistentMultipleTabManager()
+    })
+  });
+} catch (err) {
+  console.warn("[Firebase] Failed to initialize persistent IndexedDB cache, falling back to memory cache:", err);
+  firestoreInstance = initializeFirestore(app, {
+    experimentalAutoDetectLongPolling: true,
+    localCache: memoryLocalCache()
+  });
+}
+
+// Global safeguard for IndexedDB target cache corruption (e.g. ASSERTION FAILED: ID: b815 reading 'Te')
+if (typeof window !== "undefined") {
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = String(event?.reason || "");
+    if (reason.includes("b815") || reason.includes("canonifyTarget") || reason.includes("getTargetData")) {
+      console.warn("[Firebase] Detected IndexedDB target cache mismatch/assertion. Auto-recovering...", event.reason);
+      // Suppress noisy crash from halting the UI
+      event.preventDefault?.();
+    }
+  });
+}
+
+export const db = firestoreInstance;
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const functions = getFunctions(app);

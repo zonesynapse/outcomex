@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { db, auth } from "../firebase";
-import { doc, collection, onSnapshot, setDoc, getDoc, getDocs, query, where } from "firebase/firestore";
+import { doc, collection, onSnapshot, setDoc, getDoc, getDocs, query, where, updateDoc } from "firebase/firestore";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import {
@@ -91,7 +91,9 @@ const parseSubjectCodeKey = (val) => {
   if (str.includes(' - ')) {
     str = str.split(' - ')[0].trim();
   }
-  return str.split(/\s+/)[0].trim().toUpperCase();
+  str = str.split(' — ')[0].split(':')[0].trim().toUpperCase();
+  const spaced = str.match(/^([A-Z]{2,}\s+\d+[A-Z0-9]*)/);
+  return (spaced ? spaced[1] : str.split(/\s+/)[0]).trim();
 };
 
 const extractMarksDocMeta = (d) => {
@@ -1485,8 +1487,77 @@ export default function Reports() {
 
   const handleAddRow = (index) => {
     const newStudents = [...students];
-    newStudents.splice(index + 1, 0, { reg: "", name: "", regNo: "" });
+    newStudents.splice(index + 1, 0, { reg: "", name: "", regNo: "", status: "active" });
     setStudents(newStudents);
+  };
+
+  const handleToggleStudentStatus = async (index) => {
+    const student = students[index];
+    if (!student || !student.reg) return;
+    const currentStatus = student.status || "active";
+    const newStatus = currentStatus === "inactive" ? "active" : "inactive";
+
+    // 1. Update local state immediately
+    const newStudents = [...students];
+    newStudents[index] = { ...student, status: newStatus };
+    setStudents(newStudents);
+
+    // 2. Persist to Firestore students collection
+    if (!batch || !programme || !department) return;
+    const progKey = formatProgrammeKey(programme);
+    const sectionSuffix = section ? `_${sanitizeKey(section)}` : '';
+    const studentDocId = `${sanitizeKey(batch)}_${progKey}_${sanitizeKey(department)}${sectionSuffix}`;
+    const studentRef = doc(db, 'students', studentDocId);
+    const selSemNum = deriveSemesterNumber(semester);
+    const semKey = (academicYear && selSemNum != null) ? `${academicYear}_${selSemNum}` : null;
+
+    try {
+      const snap = await getDoc(studentRef);
+      const snapData = snap.exists() ? snap.data() : {};
+      const updatePayload = {};
+
+      if (selSemNum != null) {
+        // Debarred / Inactive from this semester onwards (e.g. from 6th sem onwards: Sem 6, 7, 8 excluded; Sem 1 to 5 active)
+        const existingInactiveFromSem = snapData._inactiveFromSem ? { ...snapData._inactiveFromSem } : {};
+        if (newStatus === "inactive") {
+          existingInactiveFromSem[student.reg] = selSemNum;
+        } else {
+          delete existingInactiveFromSem[student.reg];
+        }
+        updatePayload._inactiveFromSem = existingInactiveFromSem;
+
+        if (semKey) {
+          const existingStatusBySem = snapData._statusBySem ? { ...snapData._statusBySem } : {};
+          existingStatusBySem[semKey] = {
+            ...(existingStatusBySem[semKey] || {}),
+            [student.reg]: newStatus
+          };
+          updatePayload._statusBySem = existingStatusBySem;
+        }
+      } else if (academicYear) {
+        // Targeted academic year inactivation
+        const existingStatusByAY = snapData._statusByAY ? { ...snapData._statusByAY } : {};
+        existingStatusByAY[academicYear] = {
+          ...(existingStatusByAY[academicYear] || {}),
+          [student.reg]: newStatus
+        };
+        updatePayload._statusByAY = existingStatusByAY;
+      } else {
+        // Global inactivation (All Academic Years & All Semesters)
+        const existingStatus = snapData._status ? { ...snapData._status } : {};
+        existingStatus[student.reg] = newStatus;
+        updatePayload._status = existingStatus;
+      }
+
+      await setDoc(studentRef, updatePayload, { merge: true });
+
+      setSuccessMessage(`Student ${student.name || student.reg} is now ${newStatus === 'active' ? 'Active' : 'Inactive'}${semKey ? ` in ${semester}` : (academicYear ? ` in AY ${academicYear}` : '')}.`);
+      setShowSuccess(true);
+      setTimeout(() => setShowSuccess(false), 3000);
+    } catch (err) {
+      console.error("Failed to update student status:", err);
+      showAlert("Error", "Failed to update status in database.");
+    }
   };
 
   const handleRemoveRow = (index) => {
@@ -1672,7 +1743,7 @@ export default function Reports() {
                   studentList = studentList.map(s => ({
                     ...s,
                     admNo: s.reg,
-                    regNo: sectionIndexData[s.reg]?.regNo || ""
+                    regNo: String(sectionIndexData[s.reg]?.regNo || "").trim()
                   }));
                 }
               } catch (e) { }
@@ -1686,9 +1757,64 @@ export default function Reports() {
               if (Object.keys(regNos).length > 0) {
                 studentList = studentList.map(s => ({
                   ...s,
-                  regNo: regNos[s.reg] || s.regNo
+                  regNo: String(regNos[s.reg] || s.regNo || "").trim()
                 }));
               }
+              // Filter by joining academic year — students only show from their joining AY onwards
+              const joiningAY = data._joiningAY || {};
+              if (academicYear) {
+                studentList = studentList.filter(s => {
+                  let jAY = joiningAY[s.reg];
+                  if (!jAY) return true;
+                  if (jAY.includes("-") && Math.abs(parseInt(jAY.split("-")[1], 10) - parseInt(jAY.split("-")[0], 10)) > 1) {
+                    const startMatch = jAY.match(/\b(19\d{2}|20\d{2})\b/);
+                    if (startMatch) {
+                      const startYr = parseInt(startMatch[1], 10);
+                      jAY = `${startYr}-${startYr + 1}`;
+                    }
+                  }
+                  return jAY <= academicYear;
+                });
+              }
+
+              // Filter by joining semester — students only show from their joining Semester onwards
+              const joiningSem = data._joiningSem || {};
+              const selSemNum = deriveSemesterNumber(semester);
+              if (selSemNum != null) {
+                studentList = studentList.filter(s => {
+                  const jSem = joiningSem[s.reg] ?? data._student_data?.[s.reg]?.joiningSem ?? (data._student_data?.[s.reg]?.admissionType === 'Lateral Entry' ? 3 : 1);
+                  if (jSem != null && Number(jSem) > Number(selSemNum)) {
+                    return false;
+                  }
+                  return true;
+                });
+              }
+
+              // Resolve student active/inactive status (default is active)
+              const semKey = (academicYear && selSemNum != null) ? `${academicYear}_${selSemNum}` : null;
+              const statusBySem = (data._statusBySem && semKey) ? data._statusBySem[semKey] : null;
+              const studentStatus = data._status || {};
+              const statusByAY = (data._statusByAY && academicYear) ? data._statusByAY[academicYear] : null;
+              const inactiveFromSem = data._inactiveFromSem || {};
+              studentList = studentList.map(s => {
+                let st = "active";
+                const inactSem = inactiveFromSem[s.reg];
+                if (selSemNum != null && inactSem != null && Number(selSemNum) >= Number(inactSem)) {
+                  // Inactive from this semester onwards (e.g. from Sem 6 onwards)
+                  st = "inactive";
+                } else if (statusBySem && (statusBySem[s.reg] === "inactive" || statusBySem[s.reg] === false)) {
+                  st = "inactive";
+                } else if (statusByAY && (statusByAY[s.reg] === "inactive" || statusByAY[s.reg] === false)) {
+                  st = "inactive";
+                } else if (!statusBySem && !statusByAY && inactSem == null && (studentStatus[s.reg] === "inactive" || studentStatus[s.reg] === false)) {
+                  st = "inactive";
+                }
+                return {
+                  ...s,
+                  status: st
+                };
+              });
+
               // Filter by course enrolments for subject-specific modules
               if ((module === "consolidation" || module === "internal" || module === "log-report") && selectedSubject && academicYear && semester) {
                 const subjectCode = selectedSubject.split(' - ')[0];
@@ -1705,7 +1831,7 @@ export default function Reports() {
                 }
               }
               // Sort by regNo (displayed value) first, then by reg via _order
-              studentList.sort((a, b) => String(a.regNo || a.reg).localeCompare(String(b.regNo || b.reg), undefined, { numeric: true, sensitivity: 'base' }));
+              studentList.sort((a, b) => String(a.regNo || a.reg).trim().localeCompare(String(b.regNo || b.reg).trim(), undefined, { numeric: true, sensitivity: 'base' }));
               setStudents(studentList);
               setLoadingStudents(false);
             }
@@ -2029,19 +2155,46 @@ export default function Reports() {
         const targetCode = parseSubjectCodeKey(extraSubject);
         const batchYear = yearStartOf(batch);
         let qpList = [];
-        try {
-          const qpSnap = await getDocs(collection(db, 'generated_qps'));
-          qpSnap.forEach(docSnap => {
-            const dd = docSnap.data() || {};
-            const isFlat = dd.subject || dd.subject_code || dd.parts || dd.assignment_config || dd.qpaper_name;
-            if (isFlat) { qpList.push({ ...dd, _fieldId: docSnap.id }); return; }
-            Object.entries(dd).forEach(([fk, summary]) => {
-              if (summary && typeof summary === 'object' && (summary.subject || summary.batch)) {
-                qpList.push({ ...summary, _fieldId: fk, _parentId: docSnap.id });
+        const targetedQpDocIds = [];
+        if (department && academicYear && targetCode) {
+          const cleanDept = sanitizeKey(department);
+          if (section) targetedQpDocIds.push(`${cleanDept}_${academicYear}_${targetCode}_${sanitizeKey(section)}`);
+          targetedQpDocIds.push(`${cleanDept}_${academicYear}_${targetCode}`);
+        }
+
+        for (const qpDocId of targetedQpDocIds) {
+          try {
+            const qDoc = await getDoc(doc(db, 'generated_qps', qpDocId));
+            if (qDoc.exists()) {
+              const dd = qDoc.data() || {};
+              const isFlat = dd.subject || dd.subject_code || dd.parts || dd.assignment_config || dd.qpaper_name;
+              if (isFlat) { qpList.push({ ...dd, _fieldId: qDoc.id }); }
+              else {
+                Object.entries(dd).forEach(([fk, summary]) => {
+                  if (summary && typeof summary === 'object' && (summary.subject || summary.batch)) {
+                    qpList.push({ ...summary, _fieldId: fk, _parentId: qDoc.id });
+                  }
+                });
               }
+            }
+          } catch (_) {}
+        }
+
+        if (qpList.length === 0) {
+          try {
+            const qpSnap = await getDocs(collection(db, 'generated_qps'));
+            qpSnap.forEach(docSnap => {
+              const dd = docSnap.data() || {};
+              const isFlat = dd.subject || dd.subject_code || dd.parts || dd.assignment_config || dd.qpaper_name;
+              if (isFlat) { qpList.push({ ...dd, _fieldId: docSnap.id }); return; }
+              Object.entries(dd).forEach(([fk, summary]) => {
+                if (summary && typeof summary === 'object' && (summary.subject || summary.batch)) {
+                  qpList.push({ ...summary, _fieldId: fk, _parentId: docSnap.id });
+                }
+              });
             });
-          });
-        } catch (e) { console.warn('QP list fetch failed:', e); }
+          } catch (e) { console.warn('QP list fetch failed:', e); }
+        }
         // JSON-string subjects ({"code":"BM3591",...}) must resolve via getQpSubjectCode —
         // plain parseSubjectCodeKey returns '' for them and every QP gets skipped.
         const codeOfQp = (qp) => getQpSubjectCode(qp) || parseSubjectCodeKey(qp.course || qp.subject_code || qp.courseCode);
@@ -2390,11 +2543,14 @@ export default function Reports() {
 
       all.forEach(child => {
         const studs = child.data.students || {};
+        const childCoMax = child.data.co_max_marks || {};
         Object.entries(studs).forEach(([reg, sdata]) => {
           studentAcc[reg] = studentAcc[reg] || { name: sdata.name || '' };
           Object.entries(sdata).forEach(([k, v]) => {
             if (/^CO\d+/i.test(k) && typeof v === 'number') {
-              studentAcc[reg][k] = (studentAcc[reg][k] || 0) + v;
+              const cMax = Number(childCoMax[k] || childCoMax[k.toUpperCase()] || 0);
+              const clampedV = (cMax > 0 && v > cMax) ? cMax : v;
+              studentAcc[reg][k] = (studentAcc[reg][k] || 0) + clampedV;
             }
           });
         });
@@ -2443,11 +2599,14 @@ export default function Reports() {
 
       if (childCount > 0) {
         internalChildren.forEach(child => {
+          const childCoMax = child.data.co_max_marks || {};
           Object.entries(child.data.students || {}).forEach(([reg, sdata]) => {
             if (!totalInternal[reg]) totalInternal[reg] = { name: sdata.name || '' };
             Object.entries(sdata).forEach(([k, v]) => {
               if (/^CO\d+/i.test(k) && typeof v === 'number') {
-                totalInternal[reg][k] = (totalInternal[reg][k] || 0) + v;
+                const cMax = Number(childCoMax[k] || childCoMax[k.toUpperCase()] || 0);
+                const clampedV = (cMax > 0 && v > cMax) ? cMax : v;
+                totalInternal[reg][k] = (totalInternal[reg][k] || 0) + clampedV;
               }
             });
           });
@@ -3231,10 +3390,10 @@ export default function Reports() {
       }
     });
 
-    // Store regNo overrides for students where regNo differs from reg
+    // Store regNo overrides for students where regNo is provided
     const regNoOverrides = {};
     students.forEach(s => {
-      if (s.reg && s.regNo && s.regNo !== s.reg) {
+      if (s.reg && s.regNo) {
         regNoOverrides[s.reg] = s.regNo;
       }
     });
@@ -3242,31 +3401,163 @@ export default function Reports() {
       dataToSave._regNos = regNoOverrides;
     }
 
+    // Store active/inactive status
+    const statusMap = {};
+    students.forEach(s => {
+      if (s.reg) {
+        statusMap[s.reg] = s.status || "active";
+      }
+    });
+    dataToSave._status = statusMap;
+
     try {
       // Update student_section_index FIRST so onSnapshot reads fresh data
-      if (section && students.some(s => s.regNo)) {
+      if (section && students.some(s => s.reg)) {
         const sectionIndexRef = doc(db, 'student_section_index', studentDocId);
-        const sectionIndexSnap = await getDoc(sectionIndexRef);
-        if (sectionIndexSnap.exists()) {
-          const updateData = {};
-          students.forEach(s => {
-            if (s.reg && s.name) {
-              updateData[s.reg] = {
-                admissionNo: s.reg,
-                regNo: s.regNo || "",
-                name: s.name
-              };
-            }
-          });
-          await setDoc(sectionIndexRef, updateData);
+        const updateData = {};
+        students.forEach(s => {
+          if (s.reg && s.name) {
+            updateData[s.reg] = {
+              admissionNo: s.reg,
+              regNo: s.regNo || "",
+              name: s.name
+            };
+          }
+        });
+        if (Object.keys(updateData).length > 0) {
+          await setDoc(sectionIndexRef, updateData, { merge: true });
         }
       }
 
-      // Preserve extra admission data from existing doc
+      // Sync dual-ID mapping (admissionNo <-> regNo) to student_index & existing user accounts
+      try {
+        const syncPromises = [];
+        students.forEach(s => {
+          const admNo = String(s.reg || "").trim();
+          const rNo = String(s.regNo || "").trim();
+          if (!admNo) return;
+          const idxPayload = {
+            studentDocId,
+            section: section || "",
+            batch,
+            programme,
+            department,
+            name: s.name || "",
+            admissionNo: admNo,
+            regNo: rNo || "",
+            updatedAt: new Date().toISOString()
+          };
+          syncPromises.push(setDoc(doc(db, 'student_index', sanitizeKey(admNo)), idxPayload, { merge: true }));
+          if (rNo && rNo !== admNo) {
+            syncPromises.push(setDoc(doc(db, 'student_index', sanitizeKey(rNo)), idxPayload, { merge: true }));
+            // Also update existing student user account if they registered with admissionNo earlier
+            syncPromises.push(
+              getDocs(query(collection(db, 'users'), where('regNo', '==', admNo)))
+                .then(uSnap => Promise.all(uSnap.docs.map(uDoc =>
+                  setDoc(doc(db, 'users', uDoc.id), {
+                    regNo: rNo,
+                    admissionNo: admNo,
+                    universityRegNo: rNo,
+                    linkedIds: [admNo, rNo]
+                  }, { merge: true })
+                )))
+                .catch(() => {})
+            );
+          }
+        });
+        if (syncPromises.length > 0) {
+          await Promise.all(syncPromises);
+        }
+      } catch (idxErr) {
+        console.warn("student_index dual-ID sync warning:", idxErr);
+      }
+
+      // Preserve extra admission data from existing doc & persist joiningAY, joiningSem, statusByAY, statusBySem
       try {
         const snap = await getDoc(studentRef);
-        if (snap.exists() && snap.data()._student_data) {
-          dataToSave._student_data = snap.data()._student_data;
+        const selSemNum = deriveSemesterNumber(semester);
+        const semKey = (academicYear && selSemNum != null) ? `${academicYear}_${selSemNum}` : null;
+
+        if (snap.exists()) {
+          const snapData = snap.data();
+          if (snapData._student_data) dataToSave._student_data = snapData._student_data;
+
+          const existingJoiningAY = snapData._joiningAY ? { ...snapData._joiningAY } : {};
+          const existingJoiningSem = snapData._joiningSem ? { ...snapData._joiningSem } : {};
+          students.forEach(s => {
+            if (s.reg && !existingJoiningAY[s.reg] && academicYear) {
+              existingJoiningAY[s.reg] = academicYear;
+            }
+            if (s.reg && existingJoiningSem[s.reg] == null && selSemNum != null) {
+              existingJoiningSem[s.reg] = selSemNum;
+            }
+          });
+          dataToSave._joiningAY = existingJoiningAY;
+          dataToSave._joiningSem = existingJoiningSem;
+
+          if (snapData._joiningDate) dataToSave._joiningDate = snapData._joiningDate;
+
+          // Preserve global _status if editing within a specific semester or academic year
+          if ((semKey || academicYear) && snapData._status) {
+            dataToSave._status = snapData._status;
+          }
+
+          const existingStatusByAY = snapData._statusByAY ? { ...snapData._statusByAY } : {};
+          if (academicYear) {
+            existingStatusByAY[academicYear] = {
+              ...(existingStatusByAY[academicYear] || {}),
+              ...statusMap
+            };
+            dataToSave._statusByAY = existingStatusByAY;
+          } else if (snapData._statusByAY) {
+            dataToSave._statusByAY = snapData._statusByAY;
+          }
+
+          const existingStatusBySem = snapData._statusBySem ? { ...snapData._statusBySem } : {};
+          if (semKey) {
+            existingStatusBySem[semKey] = {
+              ...(existingStatusBySem[semKey] || {}),
+              ...statusMap
+            };
+            dataToSave._statusBySem = existingStatusBySem;
+          } else if (snapData._statusBySem) {
+            dataToSave._statusBySem = snapData._statusBySem;
+          }
+
+          const existingInactiveFromSem = snapData._inactiveFromSem ? { ...snapData._inactiveFromSem } : {};
+          if (selSemNum != null) {
+            students.forEach(s => {
+              if (s.reg) {
+                if (statusMap[s.reg] === "inactive") {
+                  existingInactiveFromSem[s.reg] = selSemNum;
+                } else if (statusMap[s.reg] === "active" && existingInactiveFromSem[s.reg] === selSemNum) {
+                  delete existingInactiveFromSem[s.reg];
+                }
+              }
+            });
+            dataToSave._inactiveFromSem = existingInactiveFromSem;
+          } else if (snapData._inactiveFromSem) {
+            dataToSave._inactiveFromSem = snapData._inactiveFromSem;
+          }
+        } else {
+          if (academicYear) {
+            const newJoiningAY = {};
+            students.forEach(s => {
+              if (s.reg) newJoiningAY[s.reg] = academicYear;
+            });
+            dataToSave._joiningAY = newJoiningAY;
+            dataToSave._statusByAY = { [academicYear]: statusMap };
+          }
+          if (selSemNum != null) {
+            const newJoiningSem = {};
+            students.forEach(s => {
+              if (s.reg) newJoiningSem[s.reg] = selSemNum;
+            });
+            dataToSave._joiningSem = newJoiningSem;
+          }
+          if (semKey) {
+            dataToSave._statusBySem = { [semKey]: statusMap };
+          }
         }
       } catch (_) {}
       await setDoc(studentRef, dataToSave);
@@ -3501,67 +3792,65 @@ export default function Reports() {
             </div>
 
             {/* Academic Year */}
-            {module !== "students" && (
-              <div className="space-y-2">
-                <label className="text-sm font-bold text-zinc-600 ml-1">Select Academic Year</label>
-                <div className="relative">
-                  <select
-                    disabled={!batch}
-                    value={academicYear}
-                    onChange={(e) => {
-                      setAcademicYear(e.target.value);
-                      setSemester("");
-                      setSelectedSubject("");
-                      setExtraSubject("");
-                      setInternalSubject("");
-                      setSelectedInternalExam("");
-                      setSelectedExam("");
-                      setSyllabusData(null);
-                      setConsolidationData(null);
-                      if (module === "syllabus" || module === "consolidation" || module === "log-report" || module === "question-paper-generator") setLoadingSyllabus(true);
-                    }}
-                    className="w-full appearance-none bg-[#f0f0fa] border border-zinc-200 rounded-xl px-4 py-3 pr-10 focus:ring-2 focus:ring-blue-500 outline-none transition-all font-medium disabled:opacity-50"
-                  >
-                    <option value="">Select Academic Year</option>
-                    {getAcademicYears().map(year => (
-                      <option key={year} value={year}>{year}</option>
-                    ))}
-                  </select>
-                  <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" size={18} />
-                </div>
+            <div className="space-y-2">
+              <label className="text-sm font-bold text-zinc-600 ml-1">Select Academic Year</label>
+              <div className="relative">
+                <select
+                  disabled={!batch}
+                  value={academicYear}
+                  onChange={(e) => {
+                    setAcademicYear(e.target.value);
+                    setSemester("");
+                    setSelectedSubject("");
+                    setExtraSubject("");
+                    setInternalSubject("");
+                    setSelectedInternalExam("");
+                    setSelectedExam("");
+                    setSyllabusData(null);
+                    setConsolidationData(null);
+                    if (module === "students") setLoadingStudents(true);
+                    if (module === "syllabus" || module === "consolidation" || module === "log-report" || module === "question-paper-generator") setLoadingSyllabus(true);
+                  }}
+                  className="w-full appearance-none bg-[#f0f0fa] border border-zinc-200 rounded-xl px-4 py-3 pr-10 focus:ring-2 focus:ring-blue-500 outline-none transition-all font-medium disabled:opacity-50"
+                >
+                  <option value="">{module === "students" ? "All Academic Years" : "Select Academic Year"}</option>
+                  {getAcademicYears().map(year => (
+                    <option key={year} value={year}>{year}</option>
+                  ))}
+                </select>
+                <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" size={18} />
               </div>
-            )}
+            </div>
 
             {/* Semester */}
-            {module !== "students" && (
-              <div className="space-y-2">
-                <label className="text-sm font-bold text-zinc-600 ml-1">Select Semester Type</label>
-                <div className="relative">
-                  <select
-                    disabled={!academicYear}
-                    value={semester}
-                    onChange={(e) => {
-                      setSemester(e.target.value);
-                      setSelectedSubject("");
-                      setExtraSubject("");
-                      setInternalSubject("");
-                      setSelectedInternalExam("");
-                      setSelectedExam("");
-                      setSyllabusData(null);
-                      setConsolidationData(null);
-                      if (module === "syllabus" || module === "consolidation" || module === "log-report" || module === "question-paper-generator") setLoadingSyllabus(true);
-                    }}
-                    className="w-full appearance-none bg-[#f0f0fa] border border-zinc-200 rounded-xl px-4 py-3 pr-10 focus:ring-2 focus:ring-blue-500 outline-none transition-all font-medium disabled:opacity-50"
-                  >
-                    <option value="">Choose Semester</option>
-                    {getSemesters().map(sem => (
-                      <option key={sem} value={sem}>{sem}</option>
-                    ))}
-                  </select>
-                  <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" size={18} />
-                </div>
+            <div className="space-y-2">
+              <label className="text-sm font-bold text-zinc-600 ml-1">Select Semester</label>
+              <div className="relative">
+                <select
+                  disabled={!academicYear}
+                  value={semester}
+                  onChange={(e) => {
+                    setSemester(e.target.value);
+                    setSelectedSubject("");
+                    setExtraSubject("");
+                    setInternalSubject("");
+                    setSelectedInternalExam("");
+                    setSelectedExam("");
+                    setSyllabusData(null);
+                    setConsolidationData(null);
+                    if (module === "students") setLoadingStudents(true);
+                    if (module === "syllabus" || module === "consolidation" || module === "log-report" || module === "question-paper-generator") setLoadingSyllabus(true);
+                  }}
+                  className="w-full appearance-none bg-[#f0f0fa] border border-zinc-200 rounded-xl px-4 py-3 pr-10 focus:ring-2 focus:ring-blue-500 outline-none transition-all font-medium disabled:opacity-50"
+                >
+                  <option value="">{module === "students" ? "All Semesters" : "Choose Semester"}</option>
+                  {getSemesters().map(sem => (
+                    <option key={sem} value={sem}>{sem}</option>
+                  ))}
+                </select>
+                <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" size={18} />
               </div>
-            )}
+            </div>
 
             {/* Subject (Consolidation only) */}
             {(module === "consolidation" || module === "log-report") && (
@@ -3976,7 +4265,7 @@ export default function Reports() {
               <div className="flex items-center gap-3">
                 <h3 className="font-bold text-zinc-800">Student Name List</h3>
                 <span className="text-xs bg-blue-100 text-blue-600 px-2 py-0.5 rounded-full font-bold uppercase tracking-wider">
-                  {batch} • {programme} • {department}
+                  {batch} • {programme} • {department}{academicYear ? ` • AY: ${academicYear}` : ""}{semester ? ` • ${semester}` : ""}
                 </span>
               </div>
               <div className="flex gap-2">
@@ -4046,6 +4335,7 @@ export default function Reports() {
                           </>
                         )}
                         <th className="text-left p-4 text-xs font-bold text-zinc-400 uppercase tracking-widest border-b border-zinc-100">Name</th>
+                        <th className="text-center p-4 text-xs font-bold text-zinc-400 uppercase tracking-widest border-b border-zinc-100">Status</th>
                         {isEditing && <th className="w-24 p-4 text-center text-xs font-bold text-zinc-400 uppercase tracking-widest border-b border-zinc-100">Actions</th>}
                       </tr>
                     </thead>
@@ -4114,6 +4404,33 @@ export default function Reports() {
                               <span className="text-sm font-medium text-zinc-800">{student.name}</span>
                             )}
                           </td>
+                          <td className="p-4 text-center">
+                            <div className="inline-flex items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleStudentStatus(idx)}
+                                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 ${
+                                  student.status !== "inactive" ? "bg-emerald-500" : "bg-zinc-300"
+                                }`}
+                                title={student.status !== "inactive" ? "Click to Deactivate Student" : "Click to Activate Student"}
+                              >
+                                <span
+                                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                                    student.status !== "inactive" ? "translate-x-5" : "translate-x-0"
+                                  }`}
+                                />
+                              </button>
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${
+                                  student.status !== "inactive"
+                                    ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                    : "bg-red-50 text-red-600 border border-red-200"
+                                }`}
+                              >
+                                {student.status !== "inactive" ? "Active" : "Inactive"}
+                              </span>
+                            </div>
+                          </td>
                           {isEditing && (
                             <td className="p-4 flex justify-center gap-2">
                               <button
@@ -4136,9 +4453,9 @@ export default function Reports() {
                       ))}
                       {isEditing && students.length === 0 && (
                         <tr>
-                          <td colSpan={5} className="p-4 text-center">
+                          <td colSpan={6} className="p-4 text-center">
                             <button
-                              onClick={() => setStudents([{ reg: "", name: "", regNo: "" }])}
+                              onClick={() => setStudents([{ reg: "", name: "", regNo: "", status: "active" }])}
                               className="text-blue-500 hover:underline text-sm font-bold"
                             >
                               + Add First Student

@@ -215,11 +215,14 @@ const normAlpha = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '')
 const extractSubjectCode = (raw) => {
   if (!raw) return '';
   const s = String(raw).trim();
-  if (s.includes(' - ')) return s.split(' - ')[0].trim();
-  if (s.includes(' — ')) return s.split(' — ')[0].trim();
+  if (s.includes(' - ')) return s.split(' - ')[0].replace(/\s+/g, '').trim();
+  if (s.includes(' — ')) return s.split(' — ')[0].replace(/\s+/g, '').trim();
+  // Preserve multi-word course codes with space before digits (e.g., "CME 338" -> "CME338")
+  const spacedCodeMatch = s.match(/^([A-Za-z]{2,6}\s+\d+[A-Za-z0-9]*)(?:\s|$|\/)/);
+  if (spacedCodeMatch) return spacedCodeMatch[1].replace(/\s+/g, '').trim();
   const firstWord = s.split(/[\s/]+/)[0].trim();
   if (/^[A-Za-z0-9]+$/.test(firstWord)) return firstWord;
-  return s;
+  return s.replace(/\s+/g, '');
 };
 
 // isDeptMatch is imported dynamically from ../lib/utils (Firestore-backed registry)
@@ -1737,7 +1740,9 @@ export default function FacultyDashboard() {
           const groupProg = normClean(g.progKey);
           const progMatch = cfgProg === groupProg || cfgProg.includes(groupProg) || groupProg.includes(cfgProg) ||
             (cfgProg === 'ug' && (groupProg.includes('be') || groupProg.includes('btech'))) ||
-            (groupProg === 'ug' && (cfgProg.includes('be') || cfgProg.includes('btech')));
+            (groupProg === 'ug' && (cfgProg.includes('be') || cfgProg.includes('btech'))) ||
+            (cfgProg === 'pg' && (groupProg.includes('me') || groupProg.includes('mtech') || groupProg.includes('mba') || groupProg.includes('mca'))) ||
+            (groupProg === 'pg' && (cfgProg.includes('me') || cfgProg.includes('mtech') || cfgProg.includes('mba') || cfgProg.includes('mca')));
           if (!progMatch) return false;
         }
 
@@ -1751,9 +1756,10 @@ export default function FacultyDashboard() {
         const configBatches = Array.isArray(cfg.batch) ? cfg.batch : (cfg.batch ? [cfg.batch] : []);
         if (configBatches.length > 0) {
           const groupBatch = normClean(g.batch);
+          const groupBatchStart = String(g.batch || '').match(/\d{4}/)?.[0] || '';
           const batchMatch = configBatches.some(b => {
             const cb = normClean(b);
-            return cb === groupBatch || cb.includes(groupBatch) || groupBatch.includes(cb);
+            return cb === groupBatch || cb.includes(groupBatch) || groupBatch.includes(cb) || (groupBatchStart && cb.includes(groupBatchStart));
           });
           if (!batchMatch) return false;
         }
@@ -1767,10 +1773,19 @@ export default function FacultyDashboard() {
         return isGroupOdd === isConfigOdd;
       });
 
+      const attStartStr = as?.attendanceStartDate || as?.startDate;
+      const attEndStr = as?.attendanceEndDate || as?.endDate;
+
+      // Strict Academic Calendar Attendance Range enforcement:
+      // If semester_config entries exist, only check missing attendance within the configured Attendance Range
+      if (semesterConfigs.length > 0 && (!as || !attStartStr || !attEndStr)) {
+        return;
+      }
+
       let semStart, semEnd;
-      if (as && as.startDate && as.endDate) {
-        semStart = new Date(as.startDate + 'T00:00:00');
-        semEnd = new Date(as.endDate + 'T00:00:00');
+      if (as && attStartStr && attEndStr) {
+        semStart = new Date(attStartStr + 'T00:00:00');
+        semEnd = new Date(attEndStr + 'T00:00:00');
       } else {
         semStart = new Date(today);
         semStart.setDate(today.getDate() - 30);

@@ -216,6 +216,52 @@ export const isBatchMatch = (b1, b2) => {
 };
 
 /**
+ * Standardize academic year matching (e.g. 2025-2026 matches 2025-26 or 2025 - 2026).
+ */
+export const isAcademicYearMatch = (y1, y2) => {
+  if (!y1 || !y2) return false;
+  const s1 = String(y1).trim().toLowerCase();
+  const s2 = String(y2).trim().toLowerCase();
+  if (s1 === s2) return true;
+  const m1 = s1.match(/\d{4}\s*[-_]\s*\d{2,4}/);
+  const m2 = s2.match(/\d{4}\s*[-_]\s*\d{2,4}/);
+  if (m1 && m2) {
+    const norm = (str) => {
+      const parts = str.split(/[-_]/);
+      const start = parts[0].trim();
+      let end = parts[1].trim();
+      if (end.length === 2) end = '20' + end;
+      return `${start}-${end}`;
+    };
+    return norm(m1[0]) === norm(m2[0]);
+  }
+  return false;
+};
+
+/**
+ * Checks whether a fee concession is applicable to a specific target academic year.
+ * Supports multi-year selection (academicYears array or comma-separated string).
+ */
+export const isConcessionApplicableToYear = (c, targetAy) => {
+  if (!c) return false;
+  if (!targetAy || targetAy === "ALL" || targetAy === "All Academic Years") return true;
+
+  // 1. Array of academicYears
+  if (Array.isArray(c.academicYears) && c.academicYears.length > 0) {
+    if (c.academicYears.includes("ALL") || c.academicYears.includes("All Academic Years")) return true;
+    return c.academicYears.some(y => isAcademicYearMatch(y, targetAy));
+  }
+
+  // 2. Comma-separated or single string in academicYear or validAcademicYear
+  const raw = String(c.academicYear || c.validAcademicYear || "").trim();
+  if (!raw || raw === "ALL" || raw === "All Academic Years") return true;
+
+  const parts = raw.split(",").map(p => p.trim()).filter(Boolean);
+  if (parts.includes("ALL") || parts.includes("All Academic Years")) return true;
+  return parts.some(y => isAcademicYearMatch(y, targetAy));
+};
+
+/**
  * Flexible programme matching ensuring UG matches B.E. / B.Tech and PG matches M.E. / M.Tech / MBA.
  */
 export const isProgMatch = (fProg, sProg) => {
@@ -358,10 +404,12 @@ export const aggregatePaymentsByStudent = (payments = [], lookup = new Map()) =>
 
 /**
  * Aggregates approved concessions per canonical student key.
+ * If targetYear is provided, only concessions applicable to that academic year are included.
  */
-export const aggregateConcessionsByStudent = (concessions = [], lookup = new Map()) => {
+export const aggregateConcessionsByStudent = (concessions = [], lookup = new Map(), targetYear = "") => {
   const studentConcessionsMap = new Map();
   concessions.filter(c => c.status === "approved" || !c.status).forEach(c => {
+    if (targetYear && !isConcessionApplicableToYear(c, targetYear)) return;
     const amt = Number(c.amount || 0);
     if (amt <= 0) return;
 

@@ -1,13 +1,13 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import Layout from "../components/Layout";
 import { auth, db } from "../firebase";
-import { doc, onSnapshot } from "firebase/firestore";
-import { isMasterOrAdmin } from "../lib/utils";
+import { doc, onSnapshot, updateDoc, getDoc } from "firebase/firestore";
+import { isMasterOrAdmin, formatProgrammeKey } from "../lib/utils";
 import {
   getSeatConfigurationsRealtime,
   saveSeatConfiguration,
 } from "../services/seatService";
-import { getEnquiriesRealtime } from "../services/enquiryService";
+import { getEnquiriesRealtime, syncEnquiryToApprovedAdmissions } from "../services/enquiryService";
 import { getScholarshipsRealtime, addScholarship, deleteScholarship } from "../services/scholarshipService";
 import {
   getCommunitiesRealtime,
@@ -15,6 +15,9 @@ import {
   deleteCommunity,
 } from "../services/configService";
 import { useDepartments } from "../hooks/useDepartments";
+import { useAdmissionAcademicYear } from "../hooks/useAdmissionAcademicYear";
+import AdmissionAcademicYearBar from "../components/AdmissionAcademicYearBar";
+import { resolveRecordAcademicYear } from "../services/admissionYearService";
 import {
   Users,
   BookOpen,
@@ -24,9 +27,13 @@ import {
   Save,
   X,
   Plus,
+  Search,
+  Calendar,
+  ChevronRight,
 } from "lucide-react";
 
 export default function SeatManagement() {
+  const { academicYears, yearRanges, selectedAcademicYear, setSelectedAcademicYear } = useAdmissionAcademicYear();
   const { departments: programDepartments } = useDepartments();
   const [seatConfigs, setSeatConfigs] = useState({});
   const [enquiries, setEnquiries] = useState([]);
@@ -56,23 +63,22 @@ export default function SeatManagement() {
   const [destCommunity, setDestCommunity] = useState("");
   const [transferCount, setTransferCount] = useState("");
 
+  // Department student namelist modal state
+  const [selectedDeptModal, setSelectedDeptModal] = useState(null);
+  const [deptStudentSearch, setDeptStudentSearch] = useState("");
+  const [editingJoinDateId, setEditingJoinDateId] = useState(null);
+  const [editingJoinDateValue, setEditingJoinDateValue] = useState("");
+  const [savingJoinDateId, setSavingJoinDateId] = useState(null);
+  const [bulkJoinDate, setBulkJoinDate] = useState("");
+  const [savingBulkJoinDate, setSavingBulkJoinDate] = useState(false);
+
   const isEditingRef = useRef(isEditing);
   useEffect(() => {
     isEditingRef.current = isEditing;
   }, [isEditing]);
 
   useEffect(() => {
-    // Fetch current user data for role check
-    let unsubscribeUser = () => {};
-    if (auth.currentUser) {
-      unsubscribeUser = onSnapshot(doc(db, "users", auth.currentUser.uid), (snap) => {
-        if (snap.exists()) {
-          setUserData(snap.data());
-        }
-      });
-    }
-
-    // 1. Fetch seat configurations
+    setIsEditing(false);
     const unsubscribeConfigs = getSeatConfigurationsRealtime(
       (data) => {
         const normalizedData = {};
@@ -103,7 +109,24 @@ export default function SeatManagement() {
         }
       },
       (err) => console.error(err),
+      selectedAcademicYear
     );
+
+    return () => {
+      unsubscribeConfigs();
+    };
+  }, [selectedAcademicYear]);
+
+  useEffect(() => {
+    // Fetch current user data for role check
+    let unsubscribeUser = () => {};
+    if (auth.currentUser) {
+      unsubscribeUser = onSnapshot(doc(db, "users", auth.currentUser.uid), (snap) => {
+        if (snap.exists()) {
+          setUserData(snap.data());
+        }
+      });
+    }
 
     // 2. Fetch enquiries for filled seats calculation
     const unsubscribeEnquiries = getEnquiriesRealtime(
@@ -132,7 +155,6 @@ export default function SeatManagement() {
     );
 
     return () => {
-      unsubscribeConfigs();
       unsubscribeEnquiries();
       unsubscribeCommunities();
       unsubscribeScholarships();
@@ -142,11 +164,12 @@ export default function SeatManagement() {
 
   const isAdmin = isMasterOrAdmin(userData?.role, auth.currentUser?.email);
 
-  // Calculate filled seats from enquiries (only status === "Approved")
+  // Calculate filled seats from enquiries (only status === "Approved" for selectedAcademicYear)
   const filledSeatsByDept = useMemo(() => {
     const counts = {};
     enquiries.forEach((enq) => {
       if (enq.status !== "Approved") return;
+      if (resolveRecordAcademicYear(enq, yearRanges) !== selectedAcademicYear) return;
 
       const dept = enq.department;
       if (!dept) return;
@@ -175,7 +198,175 @@ export default function SeatManagement() {
       }
     });
     return counts;
-  }, [enquiries]);
+  }, [enquiries, yearRanges, selectedAcademicYear]);
+
+  const resolveJoinDate = (enq) => {
+    if (!enq) return "";
+    if (enq.admissionDate) return String(enq.admissionDate).slice(0, 10);
+    if (enq.enquiryDate) return String(enq.enquiryDate).slice(0, 10);
+    if (enq.createdAt) {
+      const d = new Date(enq.createdAt);
+      if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+    }
+    return "";
+  };
+
+  const formatJoinDateDisplay = (dateStr) => {
+    if (!dateStr) return "—";
+    const parts = String(dateStr).split("-");
+    if (parts.length === 3) return `${parts[2]}-${parts[1]}-${parts[0]}`;
+    return dateStr;
+  };
+
+  const selectedDeptStudents = useMemo(() => {
+    if (!selectedDeptModal) return [];
+    const list = enquiries.filter(
+      (enq) =>
+        enq.status === "Approved" &&
+        enq.department === selectedDeptModal &&
+        resolveRecordAcademicYear(enq, yearRanges) === selectedAcademicYear,
+    );
+    const q = deptStudentSearch.trim().toLowerCase();
+    const filtered = q
+      ? list.filter((enq) => {
+          const name = String(enq.studentName || enq.name || "").toLowerCase();
+          const adm = String(enq.admissionNo || enq.applicationNo || enq.enquiryId || "").toLowerCase();
+          const quota = String(enq.quotaAskedFor || "").toLowerCase();
+          const comm = String(enq.community || "").toLowerCase();
+          const mob = String(enq.mobile || enq.parentMobile || "").toLowerCase();
+          return name.includes(q) || adm.includes(q) || quota.includes(q) || comm.includes(q) || mob.includes(q);
+        })
+      : list;
+    return [...filtered].sort((a, b) => {
+      const idA = String(a.admissionNo || a.applicationNo || a.studentName || "");
+      const idB = String(b.admissionNo || b.applicationNo || b.studentName || "");
+      return idA.localeCompare(idB, undefined, { numeric: true, sensitivity: "base" });
+    });
+  }, [enquiries, selectedDeptModal, yearRanges, selectedAcademicYear, deptStudentSearch]);
+
+  const handleSaveJoinDate = async (enq) => {
+    const newDate = String(editingJoinDateValue || "").trim();
+    if (!newDate) {
+      alert("Please select a valid join date.");
+      return;
+    }
+    setSavingJoinDateId(enq.id);
+    try {
+      await updateDoc(doc(db, "enquiries", enq.id), {
+        admissionDate: newDate,
+        updatedAt: Date.now(),
+      });
+      await syncEnquiryToApprovedAdmissions({ ...enq, admissionDate: newDate });
+
+      // Also sync _joiningDate in students collection if student record exists
+      const regNo = String(enq.admissionNo || enq.applicationNo || "").trim();
+      const dept = String(enq.department || "").trim();
+      if (regNo && dept) {
+        const progKey = formatProgrammeKey(enq.programme || (/^M\.|^MBA|^MCA/i.test(dept) ? "PG" : "UG"));
+        let batch = enq.batch || "";
+        if (!batch || !batch.includes("-")) {
+          const ym = String(enq.enquiryId || enq.applicationNo || newDate).match(/\d{4}/);
+          const sy = ym ? parseInt(ym[0], 10) : new Date().getFullYear();
+          batch = `${sy}-${sy + (progKey === "PG" ? 2 : 4)}`;
+        }
+        const cleanBatch = String(batch).replace(/[.#$[\]/]/g, "_");
+        const cleanDept = String(dept).replace(/[.#$[\]/]/g, "_");
+        const baseDocId = `${cleanBatch}_${progKey}_${cleanDept}`;
+        for (const candidateId of [baseDocId, `${baseDocId}_Sec-A`, `${baseDocId}_Sec-B`]) {
+          const stRef = doc(db, "students", candidateId);
+          const stSnap = await getDoc(stRef);
+          if (stSnap.exists()) {
+            const stData = stSnap.data() || {};
+            if (stData[regNo] !== undefined || stData._joiningDate?.[regNo] !== undefined) {
+              await updateDoc(stRef, {
+                [`_joiningDate.${regNo}`]: newDate,
+              });
+            }
+          }
+        }
+      }
+
+      setEditingJoinDateId(null);
+      setEditingJoinDateValue("");
+    } catch (err) {
+      console.error("Failed to update join date:", err);
+      alert("Failed to update join date. Please try again.");
+    } finally {
+      setSavingJoinDateId(null);
+    }
+  };
+
+  const handleApplyBulkJoinDate = async () => {
+    const newDate = String(bulkJoinDate || "").trim();
+    if (!newDate) {
+      alert("Please select a common join date.");
+      return;
+    }
+    if (selectedDeptStudents.length === 0) return;
+    if (!window.confirm(`Set Join Date ${formatJoinDateDisplay(newDate)} for all ${selectedDeptStudents.length} students in ${selectedDeptModal}?`)) {
+      return;
+    }
+    setSavingBulkJoinDate(true);
+    try {
+      await Promise.all(
+        selectedDeptStudents.map(async (enq) => {
+          await updateDoc(doc(db, "enquiries", enq.id), {
+            admissionDate: newDate,
+            updatedAt: Date.now(),
+          });
+          await syncEnquiryToApprovedAdmissions({ ...enq, admissionDate: newDate });
+        }),
+      );
+
+      // Sync _joiningDate in students collection per unique batch/dept doc
+      const studentsUpdatesByDoc = {};
+      selectedDeptStudents.forEach((enq) => {
+        const regNo = String(enq.admissionNo || enq.applicationNo || "").trim();
+        const dept = String(enq.department || "").trim();
+        if (!regNo || !dept) return;
+        const progKey = formatProgrammeKey(enq.programme || (/^M\.|^MBA|^MCA/i.test(dept) ? "PG" : "UG"));
+        let batch = enq.batch || "";
+        if (!batch || !batch.includes("-")) {
+          const ym = String(enq.enquiryId || enq.applicationNo || newDate).match(/\d{4}/);
+          const sy = ym ? parseInt(ym[0], 10) : new Date().getFullYear();
+          batch = `${sy}-${sy + (progKey === "PG" ? 2 : 4)}`;
+        }
+        const cleanBatch = String(batch).replace(/[.#$[\]/]/g, "_");
+        const cleanDept = String(dept).replace(/[.#$[\]/]/g, "_");
+        const baseDocId = `${cleanBatch}_${progKey}_${cleanDept}`;
+        for (const candidateId of [baseDocId, `${baseDocId}_Sec-A`, `${baseDocId}_Sec-B`]) {
+          if (!studentsUpdatesByDoc[candidateId]) studentsUpdatesByDoc[candidateId] = [];
+          studentsUpdatesByDoc[candidateId].push(regNo);
+        }
+      });
+
+      await Promise.all(
+        Object.entries(studentsUpdatesByDoc).map(async ([candidateId, regNos]) => {
+          const stRef = doc(db, "students", candidateId);
+          const stSnap = await getDoc(stRef);
+          if (!stSnap.exists()) return;
+          const stData = stSnap.data() || {};
+          const patch = {};
+          regNos.forEach((r) => {
+            if (stData[r] !== undefined || stData._joiningDate?.[r] !== undefined) {
+              patch[`_joiningDate.${r}`] = newDate;
+            }
+          });
+          if (Object.keys(patch).length > 0) {
+            await updateDoc(stRef, patch);
+          }
+        }),
+      );
+
+      setEditingJoinDateId(null);
+      setEditingJoinDateValue("");
+    } catch (err) {
+      console.error("Failed to apply common join date:", err);
+      alert("Failed to update join dates. Please try again.");
+    } finally {
+      setSavingBulkJoinDate(false);
+    }
+  };
 
   // Derived state for the UI
   const departments = useMemo(() => {
@@ -307,7 +498,7 @@ export default function SeatManagement() {
             ...editFormData[dept],
             totalIntake: calculateTotalIntake(editFormData[dept]),
           };
-          return saveSeatConfiguration(dept, configToSave);
+          return saveSeatConfiguration(dept, configToSave, selectedAcademicYear);
         }),
       );
       setIsEditing(false);
@@ -485,7 +676,7 @@ export default function SeatManagement() {
       targetConfig.totalIntake = calculateTotalIntake(targetConfig);
 
       // Save via service
-      await saveSeatConfiguration(transferDept, targetConfig);
+      await saveSeatConfiguration(transferDept, targetConfig, selectedAcademicYear);
 
       // Close modal and reset
       setShowTransferModal(false);
@@ -541,6 +732,14 @@ export default function SeatManagement() {
   return (
     <Layout title="Seat Management">
       <div className="p-4 sm:p-6 md:p-8 max-w-full xl:max-w-[95%] 2xl:max-w-[1600px] mx-auto space-y-8 bg-zinc-50/30 min-h-screen">
+        <AdmissionAcademicYearBar
+          academicYears={academicYears}
+          yearRanges={yearRanges}
+          selectedYear={selectedAcademicYear}
+          onSelectYear={setSelectedAcademicYear}
+          allowCreate={false}
+        />
+
         {/* Summary Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 lg:gap-6">
           <div className="bg-white p-5 rounded-2xl border border-zinc-200/70 shadow-sm hover:shadow-md transition-shadow flex items-center gap-4 relative overflow-hidden group">
@@ -621,15 +820,21 @@ export default function SeatManagement() {
                   return (
                     <div
                       key={dept}
-                      className="bg-white p-5 rounded-2xl border border-zinc-200/70 shadow-sm hover:shadow-md transition-shadow space-y-4 relative overflow-hidden group"
+                      onClick={() => {
+                        setSelectedDeptModal(dept);
+                        setDeptStudentSearch("");
+                        setEditingJoinDateId(null);
+                      }}
+                      className="bg-white p-5 rounded-2xl border border-zinc-200/70 shadow-sm hover:shadow-md hover:border-[#120c7a]/30 transition-all space-y-4 relative overflow-hidden group cursor-pointer"
                     >
                       <div className="flex justify-between items-start">
                         <div className="space-y-0.5">
-                          <h5 className="font-bold text-zinc-800 text-[17px] leading-tight">
-                            {dept}
+                          <h5 className="font-bold text-zinc-800 text-[17px] leading-tight group-hover:text-[#120c7a] transition-colors flex items-center gap-1.5">
+                            <span>{dept}</span>
+                            <ChevronRight size={15} className="text-zinc-400 group-hover:text-[#120c7a] group-hover:translate-x-0.5 transition-all shrink-0" />
                           </h5>
                           <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-widest">
-                            Department
+                            Department · Click for Namelist
                           </p>
                         </div>
                         {renderStatus(filledAmount, total)}
@@ -1559,6 +1764,202 @@ export default function SeatManagement() {
                     <span>Add Scholarship</span>
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Department Student Namelist Modal */}
+        {selectedDeptModal && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-zinc-950/40 backdrop-blur-sm transition-all duration-300"
+            onClick={() => {
+              setSelectedDeptModal(null);
+              setEditingJoinDateId(null);
+            }}
+          >
+            <div
+              className="bg-white rounded-2xl shadow-xl shadow-zinc-900/10 w-full max-w-5xl flex flex-col max-h-[88dvh] overflow-hidden ring-1 ring-zinc-900/5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-6 py-4 border-b border-zinc-200/80 flex flex-wrap justify-between items-center gap-3 bg-zinc-50/70 shrink-0">
+                <div>
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <h3 className="font-bold text-zinc-900 text-lg tracking-tight">
+                      {selectedDeptModal}
+                    </h3>
+                    <span className="px-2.5 py-0.5 bg-blue-50 text-[#120c7a] border border-blue-200/70 rounded-full text-xs font-bold">
+                      {selectedAcademicYear}
+                    </span>
+                    <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200/70 rounded-full text-xs font-bold">
+                      {selectedDeptStudents.length} Students
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Approved admission namelist — click Edit on Join Date to update
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  {selectedDeptStudents.length > 0 && (
+                    <div className="flex items-center gap-1.5 bg-white border border-zinc-200 rounded-lg px-2.5 py-1 shadow-sm">
+                      <span className="text-[11px] font-semibold text-zinc-500 whitespace-nowrap">
+                        Common Date:
+                      </span>
+                      <input
+                        type="date"
+                        value={bulkJoinDate}
+                        onChange={(e) => setBulkJoinDate(e.target.value)}
+                        disabled={savingBulkJoinDate}
+                        className="text-xs text-zinc-800 bg-transparent outline-none"
+                      />
+                      <button
+                        onClick={handleApplyBulkJoinDate}
+                        disabled={savingBulkJoinDate || !bulkJoinDate}
+                        className="px-2.5 py-1 bg-[#120c7a] hover:bg-[#1a148a] text-white text-[11px] font-semibold rounded-md transition-colors disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {savingBulkJoinDate ? "Applying..." : `Apply to All (${selectedDeptStudents.length})`}
+                      </button>
+                    </div>
+                  )}
+                  <div className="relative">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+                    <input
+                      type="text"
+                      value={deptStudentSearch}
+                      onChange={(e) => setDeptStudentSearch(e.target.value)}
+                      placeholder="Search name, adm no, quota..."
+                      className="pl-8 pr-3 py-1.5 text-xs sm:text-sm bg-white border border-zinc-300 rounded-lg focus:ring-2 focus:ring-[#120c7a]/20 focus:border-[#120c7a] outline-none w-48 sm:w-56"
+                    />
+                  </div>
+                  <button
+                    onClick={() => {
+                      setSelectedDeptModal(null);
+                      setEditingJoinDateId(null);
+                    }}
+                    className="text-zinc-400 hover:text-zinc-700 hover:bg-zinc-200/60 p-1.5 rounded-lg transition-colors"
+                  >
+                    <X size={18} strokeWidth={2} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-auto flex-1">
+                {selectedDeptStudents.length === 0 ? (
+                  <div className="py-16 px-6 text-center">
+                    <Users className="mx-auto text-zinc-300 mb-3" size={32} />
+                    <p className="text-sm font-semibold text-zinc-600">
+                      No approved students found
+                    </p>
+                    <p className="text-xs text-zinc-400 mt-1">
+                      {deptStudentSearch.trim()
+                        ? "Try clearing your search filter."
+                        : `No approved admissions for ${selectedDeptModal} in ${selectedAcademicYear}.`}
+                    </p>
+                  </div>
+                ) : (
+                  <table className="w-full text-left border-collapse">
+                    <thead className="bg-zinc-50 border-b border-zinc-200 sticky top-0 z-10">
+                      <tr className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider">
+                        <th className="py-3 px-4 w-12">#</th>
+                        <th className="py-3 px-4">Admission / App No</th>
+                        <th className="py-3 px-4">Student Name</th>
+                        <th className="py-3 px-4">Quota</th>
+                        <th className="py-3 px-4">Community</th>
+                        <th className="py-3 px-4">Mobile</th>
+                        <th className="py-3 px-4 text-right min-w-[210px]">Join Date</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100 text-sm">
+                      {selectedDeptStudents.map((enq, idx) => {
+                        const admNo = enq.admissionNo || enq.applicationNo || enq.enquiryId || "—";
+                        const studentName = enq.studentName || enq.name || "—";
+                        const joinDate = resolveJoinDate(enq);
+                        const isRowEditing = editingJoinDateId === enq.id;
+                        const isSaving = savingJoinDateId === enq.id;
+
+                        return (
+                          <tr key={enq.id} className="hover:bg-zinc-50/80 transition-colors">
+                            <td className="py-3 px-4 text-xs font-semibold text-zinc-400">
+                              {idx + 1}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-xs font-semibold text-zinc-700">
+                              {admNo}
+                            </td>
+                            <td className="py-3 px-4 font-semibold text-zinc-900">
+                              {studentName}
+                            </td>
+                            <td className="py-3 px-4">
+                              {enq.quotaAskedFor ? (
+                                <span className="px-2 py-0.5 bg-blue-50 text-[#120c7a] rounded-md text-xs font-medium border border-blue-100">
+                                  {enq.quotaAskedFor}
+                                </span>
+                              ) : (
+                                <span className="text-zinc-400">—</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-xs font-medium text-zinc-600">
+                              {enq.community || "—"}
+                            </td>
+                            <td className="py-3 px-4 text-xs text-zinc-600 font-mono">
+                              {enq.mobile || enq.parentMobile || "—"}
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              {isRowEditing ? (
+                                <div className="inline-flex items-center gap-1.5 justify-end">
+                                  <input
+                                    type="date"
+                                    value={editingJoinDateValue}
+                                    onChange={(e) => setEditingJoinDateValue(e.target.value)}
+                                    disabled={isSaving}
+                                    className="px-2 py-1 text-xs border border-[#120c7a]/40 rounded-lg bg-white text-zinc-900 focus:ring-2 focus:ring-[#120c7a]/20 outline-none"
+                                  />
+                                  <button
+                                    onClick={() => handleSaveJoinDate(enq)}
+                                    disabled={isSaving || !editingJoinDateValue}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#120c7a] hover:bg-[#1a148a] text-white text-xs font-medium rounded-lg disabled:opacity-50"
+                                    title="Save Join Date"
+                                  >
+                                    <Save size={12} />
+                                    <span>{isSaving ? "..." : "Save"}</span>
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      setEditingJoinDateId(null);
+                                      setEditingJoinDateValue("");
+                                    }}
+                                    disabled={isSaving}
+                                    className="p-1 text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 rounded-lg"
+                                    title="Cancel"
+                                  >
+                                    <X size={14} />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="inline-flex items-center gap-2 justify-end">
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-700 font-mono">
+                                    <Calendar size={12} className="text-zinc-400" />
+                                    {formatJoinDateDisplay(joinDate)}
+                                  </span>
+                                  <button
+                                    onClick={() => {
+                                      setEditingJoinDateId(enq.id);
+                                      setEditingJoinDateValue(joinDate || new Date().toISOString().slice(0, 10));
+                                    }}
+                                    className="p-1.5 text-zinc-400 hover:text-[#120c7a] hover:bg-blue-50 rounded-lg transition-colors"
+                                    title="Edit Join Date"
+                                  >
+                                    <Edit size={13} />
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
               </div>
             </div>
           </div>

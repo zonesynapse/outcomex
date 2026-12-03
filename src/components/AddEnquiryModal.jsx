@@ -137,7 +137,8 @@ export default function AddEnquiryModal({
   saving = false,
   onClose,
   onSubmit,
-  showReceipt = true
+  showReceipt = true,
+  defaultAcademicYear = ""
 }) {
   const { departments: allDepartments, durations } = useDepartments();
   const { getRegulationForBatch } = useRegulations();
@@ -167,6 +168,7 @@ export default function AddEnquiryModal({
   }, []);
 
   useEffect(() => {
+    const targetAy = form.academicYear || defaultAcademicYear || undefined;
     const unsub = getSeatConfigurationsRealtime((data) => {
       const quotasSet = new Set();
       Object.values(data || {}).forEach((config) => {
@@ -177,9 +179,9 @@ export default function AddEnquiryModal({
         }
       });
       setQuotaOptions(Array.from(quotasSet));
-    }, (err) => console.error("Error loading quotas in AddEnquiryModal:", err));
+    }, (err) => console.error("Error loading quotas in AddEnquiryModal:", err), targetAy);
     return () => unsub();
-  }, []);
+  }, [form.academicYear, defaultAcademicYear]);
 
   useEffect(() => {
     const unsub = getCommunitiesRealtime((data) => {
@@ -230,7 +232,7 @@ export default function AddEnquiryModal({
       enquiryFor: initialValues?.enquiryFor ?? "",
       examinationPassedAppeared: initialValues?.examinationPassedAppeared ?? "",
       batch: initialValues?.batch ?? "",
-      academicYear: initialValues?.academicYear ?? "",
+      academicYear: initialValues?.academicYear || defaultAcademicYear || "",
       year: initialValues?.year ?? "",
       mathsMark: initialValues?.mathsMark ?? initialValues?.maths ?? initialValues?.math ?? initialValues?.hscMaths ?? initialValues?.mMark ?? "",
       physicsMark: initialValues?.physicsMark ?? initialValues?.physics ?? initialValues?.hscPhysics ?? initialValues?.pMark ?? "",
@@ -255,7 +257,7 @@ export default function AddEnquiryModal({
 
     setErrors({});
     setSameAsPresent(false);
-  }, [open, initialValues, mode]);
+  }, [open, initialValues, mode, defaultAcademicYear]);
 
   useEffect(() => {
     if (!open || readOnly) return;
@@ -308,8 +310,9 @@ export default function AddEnquiryModal({
   }, [form.programme, getActiveBatches]);
 
   const availableAcademicYears = useMemo(() => {
-    return getAcademicYears(form.batch);
-  }, [form.batch]);
+    const fromBatch = getAcademicYears(form.batch) || [];
+    return Array.from(new Set([...fromBatch, defaultAcademicYear, form.academicYear].filter(Boolean)));
+  }, [form.batch, defaultAcademicYear, form.academicYear]);
 
   const getChoice1Options = () => {
     const list = [...departments];
@@ -394,10 +397,10 @@ export default function AddEnquiryModal({
     }
 
     if (field === "programme") {
-      setForm((prev) => ({ ...prev, batch: "", academicYear: "" }));
+      setForm((prev) => ({ ...prev, batch: "", academicYear: defaultAcademicYear || "" }));
     }
     if (field === "batch") {
-      setForm((prev) => ({ ...prev, academicYear: "" }));
+      setForm((prev) => ({ ...prev, academicYear: defaultAcademicYear || prev.academicYear || "" }));
     }
     if (field === "academicYear") {
       // No dependent fields to clear for academicYear
@@ -1921,7 +1924,7 @@ export default function AddEnquiryModal({
                     </select>
                   </Field>
                   <Field label="Academic Year" required={form.status !== "Enquiry" && !readOnly} error={errors.academicYear} readOnly={readOnly}>
-                    <select value={form.academicYear} onChange={(event) => handleChange("academicYear", event.target.value)} className={`w-full rounded-xl border border-zinc-200 px-4 py-3 text-sm outline-none transition-all focus:border-[#120c7a] focus:ring-2 focus:ring-[#120c7a]/10 ${disabledClass}`} disabled={readOnly || !form.batch}>
+                    <select value={form.academicYear} onChange={(event) => handleChange("academicYear", event.target.value)} className={`w-full rounded-xl border border-zinc-200 px-4 py-3 text-sm outline-none transition-all focus:border-[#120c7a] focus:ring-2 focus:ring-[#120c7a]/10 ${disabledClass}`} disabled={readOnly || (!form.batch && !defaultAcademicYear && !form.academicYear)}>
                       <option value="">Select academic year</option>
                       {availableAcademicYears.map((y) => (
                         <option key={y} value={y}>{y}</option>

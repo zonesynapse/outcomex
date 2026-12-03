@@ -6,10 +6,10 @@ import { onAuthStateChanged } from "firebase/auth";
 import {
   IndianRupee, AlertCircle, Loader2, Wallet, Receipt, X, CheckCircle2,
   ArrowRight, ExternalLink, Clock, RefreshCw, Banknote, Copy, Check,
-  Ban, ShieldAlert, Bus, Users, Printer, FileText,
+  Ban, ShieldAlert, Bus, Users, Printer, FileText, Percent, Paperclip, Download,
 } from "lucide-react";
 import { formatBatchDisplay, formatProgrammeKey, formatDepartmentDisplay, formatProgDisplay, sanitizeKey } from "../../lib/utils";
-import { computePaidByConfig, yearStart, normHead, normalizeStandardReceiptNo } from "../../utils/feeAllocation";
+import { computePaidByConfig, yearStart, normHead, normalizeStandardReceiptNo, isConcessionApplicableToYear } from "../../utils/feeAllocation";
 import OfficialFeeReceiptModal from "../../components/OfficialFeeReceiptModal";
 
 const PAYMENT_STATUS = {
@@ -54,7 +54,7 @@ const numberToWordsINR = (num) => {
 const subscribeAppPaymentsForStudent = (student, setAppPayments) => {
   if (!student) {
     setAppPayments([]);
-    return () => {};
+    return () => { };
   }
 
   const keys = new Set();
@@ -163,14 +163,14 @@ const subscribeAppPaymentsForStudent = (student, setAppPayments) => {
 
   const unsubs = [];
   for (const k of keys) {
-    unsubs.push(onSnapshot(query(collection(db, "enquiries"), where("applicationNo", "==", k)), handleSnapshot, () => {}));
-    unsubs.push(onSnapshot(query(collection(db, "enquiries"), where("enquiryId", "==", k)), handleSnapshot, () => {}));
+    unsubs.push(onSnapshot(query(collection(db, "enquiries"), where("applicationNo", "==", k)), handleSnapshot, () => { }));
+    unsubs.push(onSnapshot(query(collection(db, "enquiries"), where("enquiryId", "==", k)), handleSnapshot, () => { }));
   }
   if (email) {
-    unsubs.push(onSnapshot(query(collection(db, "enquiries"), where("emailId", "==", email)), handleSnapshot, () => {}));
+    unsubs.push(onSnapshot(query(collection(db, "enquiries"), where("emailId", "==", email)), handleSnapshot, () => { }));
   }
   if (mobile) {
-    unsubs.push(onSnapshot(query(collection(db, "enquiries"), where("mobile", "==", mobile)), handleSnapshot, () => {}));
+    unsubs.push(onSnapshot(query(collection(db, "enquiries"), where("mobile", "==", mobile)), handleSnapshot, () => { }));
   }
 
   return () => {
@@ -309,15 +309,20 @@ export default function Fees() {
           duplicate: data.duplicate || false
         });
       } else {
-        setStatusModal({
-          open: true,
-          success: false,
-          orderId: orderId,
-          amount: 0,
-          error: data.tampered ? "Amount verification failed (tampered check)." : data.duplicate ? "Duplicate transaction detected." : `Payment ${data.status?.toLowerCase() || 'failed'}.`,
-          tampered: data.tampered || false,
-          duplicate: data.duplicate || false
-        });
+        localStorage.removeItem("pending_student_fee_order_id");
+        if (data.status === "NEW" || data.hdfcStatus === "NEW") {
+          setToast({ show: true, message: "Payment checkout was closed without completing the transaction.", type: "info" });
+        } else {
+          setStatusModal({
+            open: true,
+            success: false,
+            orderId: orderId,
+            amount: 0,
+            error: data.tampered ? "Amount verification failed (tampered check)." : data.duplicate ? "Duplicate transaction detected." : `Payment ${data.status?.toLowerCase() || 'failed'}.`,
+            tampered: data.tampered || false,
+            duplicate: data.duplicate || false
+          });
+        }
       }
     } catch (err) {
       console.error("Verify payment error:", err);
@@ -352,13 +357,13 @@ export default function Fees() {
           console.log("Checking pending student fee payment on mount:", pendingOrderId);
           await verifyPaymentOnReturn(pendingOrderId);
         }
-      } catch (_) {}
+      } catch (_) { }
     };
     checkPendingOnMount();
   }, [verifyPaymentOnReturn]);
 
   useEffect(() => {
-    let unsubUser = () => {};
+    let unsubUser = () => { };
     const unsubAuth = onAuthStateChanged(auth, (user) => {
       if (!user) {
         setLoading(false);
@@ -435,7 +440,7 @@ export default function Fees() {
               }
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       // If still missing, check enquiries collection
@@ -457,7 +462,7 @@ export default function Fees() {
               if (!foundCategory) foundCategory = getCategory(d);
               if (foundQuota && foundCategory) break;
             }
-          } catch (_) {}
+          } catch (_) { }
         }
       }
 
@@ -475,7 +480,7 @@ export default function Fees() {
     }
     const unsub = onSnapshot(collection(db, "transport_stages"), (snap) => {
       setTransportStages(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
+    }, () => { });
     return () => unsub();
   }, [studentStage]);
 
@@ -861,6 +866,46 @@ export default function Fees() {
     return subscribeAppPaymentsForStudent(studentData, setAppPayments);
   }, [studentData]);
 
+  // Subscribe to fee_concessions for this student
+  const [concessions, setConcessions] = useState([]);
+  const [viewProofDocModal, setViewProofDocModal] = useState({ open: false, url: "", name: "", type: "" });
+
+  useEffect(() => {
+    if (!studentData) {
+      setConcessions([]);
+      return;
+    }
+    const currentUid = studentData.uid || studentData.id || auth.currentUser?.uid || "";
+    const regNo = (studentData.regNo || studentData.examNumber || "").trim();
+    const appNo = (studentData.applicationNo || studentData.enquiryId || "").trim();
+
+    const concessionsMap = new Map();
+    const handleConcessionSnapshot = (snapshot) => {
+      snapshot.forEach((d) => {
+        concessionsMap.set(d.id, { id: d.id, ...d.data() });
+      });
+      setConcessions(Array.from(concessionsMap.values()));
+    };
+
+    const unsubs = [];
+    if (currentUid) {
+      unsubs.push(onSnapshot(query(collection(db, "fee_concessions"), where("studentId", "==", currentUid)), handleConcessionSnapshot, () => { }));
+      unsubs.push(onSnapshot(query(collection(db, "fee_concessions"), where("uid", "==", currentUid)), handleConcessionSnapshot, () => { }));
+    }
+    if (regNo) {
+      unsubs.push(onSnapshot(query(collection(db, "fee_concessions"), where("examNumber", "==", regNo)), handleConcessionSnapshot, () => { }));
+      unsubs.push(onSnapshot(query(collection(db, "fee_concessions"), where("regNo", "==", regNo)), handleConcessionSnapshot, () => { }));
+      unsubs.push(onSnapshot(query(collection(db, "fee_concessions"), where("studentId", "==", regNo)), handleConcessionSnapshot, () => { }));
+    }
+    if (appNo && appNo !== regNo) {
+      unsubs.push(onSnapshot(query(collection(db, "fee_concessions"), where("applicationNo", "==", appNo)), handleConcessionSnapshot, () => { }));
+    }
+
+    return () => {
+      unsubs.forEach(u => u());
+    };
+  }, [studentData]);
+
   // Semester configs from Academic Calendar — the source of "current academic year".
   const [semesterConfigs, setSemesterConfigs] = useState([]);
   useEffect(() => {
@@ -994,16 +1039,24 @@ export default function Fees() {
   // Get effective payment date (prefers original paymentDate over Firestore sync/creation timestamp)
   const getEffectivePaymentDate = useCallback((p) => {
     if (!p) return new Date(0);
-    const pd = p.paymentDate;
+    // For online/gateway payments, createdAt is the exact timestamp when the payment order occurred at the gateway
+    const isOnline = Boolean(
+      p.isOnline ||
+      p.mode === "gateway" ||
+      p.hdfcOrderId ||
+      (typeof p.orderId === "string" && p.orderId.startsWith("FEE"))
+    );
+
+    if (isOnline && p.createdAt) {
+      if (typeof p.createdAt.toDate === "function") return p.createdAt.toDate();
+      const d = new Date(p.createdAt);
+      if (!isNaN(d.getTime())) return d;
+    }
+
+    const pd = p.paymentDate || p.createdAt || p.paidAt || p.appliedAt || p.timestamp;
     if (pd) {
       if (typeof pd.toDate === "function") return pd.toDate();
       const d = new Date(pd);
-      if (!isNaN(d.getTime())) return d;
-    }
-    const ca = p.verifiedAt || p.paidAt || p.createdAt || p.timestamp;
-    if (ca) {
-      if (typeof ca.toDate === "function") return ca.toDate();
-      const d = new Date(ca);
       if (!isNaN(d.getTime())) return d;
     }
     return new Date(0);
@@ -1077,6 +1130,35 @@ export default function Fees() {
 
     const processedPayments = payments
       .filter((p) => !(p.parentOrderId && parentOrderIds.has(String(p.parentOrderId).trim().toLowerCase())))
+      .filter((p) => {
+        const st = String(p.status || "").toUpperCase().trim();
+        const hdfcSt = String(p.hdfcStatus || "").toUpperCase().trim();
+
+        // 1. Never show unattempted gateway orders that are in NEW status
+        if (st === "NEW" || hdfcSt === "NEW") return false;
+
+        // 2. Omit cancelled, abandoned, expired, or void orders
+        if (["CANCELLED", "ABANDONED", "EXPIRED", "VOID"].includes(st)) return false;
+
+        // 3. For pending gateway orders, if initiated >15 mins ago with no transaction record, omit as abandoned
+        if ((p.isOnline || p.mode === "gateway") && st === "PENDING") {
+          const hasTxn = Boolean(
+            p.gatewayResponse?.txnId ||
+            p.gatewayResponse?.epgTxnId ||
+            p.gatewayResponse?.rrn ||
+            p.transactionId ||
+            p.refNo
+          );
+          if (!hasTxn) {
+            const createdMs = p.createdAt?.toDate?.() ? p.createdAt.toDate().getTime() : new Date(p.createdAt || 0).getTime();
+            if (createdMs > 0 && (Date.now() - createdMs) > 15 * 60 * 1000) {
+              return false;
+            }
+          }
+        }
+
+        return true;
+      })
       .map((p) => {
         let rec = { ...p };
         const allocs = Array.isArray(rec.allocations) && rec.allocations.length > 0
@@ -1220,7 +1302,49 @@ export default function Fees() {
 
   const totalPaid = visiblePaid;
 
-  const pending = Math.max(0, totalFee - totalPaid);
+  const approvedConcessions = useMemo(() => {
+    return concessions.filter(c => {
+      if (c.status && c.status !== "approved") return false;
+      return isConcessionApplicableToYear(c, visibleYear);
+    });
+  }, [concessions, visibleYear]);
+
+  const totalConcession = useMemo(() => {
+    return approvedConcessions.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+  }, [approvedConcessions]);
+
+  const concessionByConfigId = useMemo(() => {
+    const map = new Map();
+    if (!approvedConcessions.length || !visibleFeeConfigs.length) return map;
+    const remDueMap = new Map();
+    visibleFeeConfigs.forEach(cfg => {
+      const p = paidByConfigId.get(cfg.id) || 0;
+      remDueMap.set(cfg.id, Math.max(0, (Number(cfg.amount) || 0) - p));
+    });
+    approvedConcessions.forEach(c => {
+      let rem = Number(c.amount || 0);
+      if (rem <= 0) return;
+      const cHeads = Array.isArray(c.feeHeads) && c.feeHeads.length > 0
+        ? c.feeHeads.map(h => normHead(h))
+        : (c.feeHead ? String(c.feeHead).split(",").map(s => normHead(s)).filter(Boolean) : []);
+      visibleFeeConfigs.forEach(cfg => {
+        if (rem <= 0) return;
+        const cfgDue = remDueMap.get(cfg.id) || 0;
+        if (cfgDue <= 0) return;
+        const yearOk = isConcessionApplicableToYear(c, cfg.academicYear);
+        const headOk = cHeads.length === 0 || cHeads.includes(normHead(cfg.head));
+        if (yearOk && headOk) {
+          const applyAmt = Math.min(rem, cfgDue);
+          map.set(cfg.id, (map.get(cfg.id) || 0) + applyAmt);
+          remDueMap.set(cfg.id, cfgDue - applyAmt);
+          rem -= applyAmt;
+        }
+      });
+    });
+    return map;
+  }, [approvedConcessions, visibleFeeConfigs, paidByConfigId]);
+
+  const pending = Math.max(0, totalFee - totalPaid - totalConcession);
 
   const expiredTransportDues = useMemo(() => {
     return visibleFeeConfigs.filter(
@@ -1240,7 +1364,7 @@ export default function Fees() {
       try {
         const d = val.toDate();
         if (d && !isNaN(d.getTime())) return d;
-      } catch (_) {}
+      } catch (_) { }
     }
     if (typeof val.seconds === "number") {
       const d = new Date(val.seconds * 1000);
@@ -1446,529 +1570,590 @@ export default function Fees() {
   return (
     <div className="p-6 md:p-10 max-w-7xl mx-auto space-y-8">
       <div className="space-y-8 no-print">
-      {toast && (
-        <div className={`fixed top-6 right-6 z-[200] max-w-md animate-in slide-in-from-right-2 fade-in duration-300 ${
-          toast.type === "success" ? "bg-emerald-50 border-emerald-200 text-emerald-800" :
-          toast.type === "error" ? "bg-red-50 border-red-200 text-red-800" :
-          "bg-amber-50 border-amber-200 text-amber-800"
-        } border-2 rounded-2xl px-5 py-4 shadow-2xl flex items-start gap-3`}>
-          <div className={`p-1 rounded-full ${
-            toast.type === "success" ? "bg-emerald-100" :
-            toast.type === "error" ? "bg-red-100" : "bg-amber-100"
-          }`}>
-            {toast.type === "success" ? <CheckCircle2 size={18} className="text-emerald-600" /> :
-             toast.type === "error" ? <Ban size={18} className="text-red-600" /> :
-             <AlertCircle size={18} className="text-amber-600" />}
-          </div>
-          <p className="text-sm font-semibold flex-1">{toast.message}</p>
-          <button onClick={() => setToast(null)} className="p-1 hover:bg-black/5 rounded-lg shrink-0">
-            <X size={16} />
-          </button>
-        </div>
-      )}
-
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white rounded-2xl shadow-lg border border-slate-100 p-6">
-          <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Total Fee</p>
-          <p className="text-2xl md:text-3xl font-black text-[#120c7a] mt-2">{formatCurrency(totalFee)}</p>
-        </div>
-        <div className="bg-white rounded-2xl shadow-lg border border-slate-100 p-6">
-          <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Total Paid</p>
-          <p className="text-2xl md:text-3xl font-black text-emerald-600 mt-2">{formatCurrency(totalPaid)}</p>
-        </div>
-        <div className={`rounded-2xl shadow-lg border p-6 ${pending > 0 ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-200'}`}>
-          <p className="text-xs font-bold uppercase tracking-widest flex items-center gap-2">
-            <AlertCircle size={14} className={pending > 0 ? 'text-red-500' : 'text-emerald-500'} />
-            <span className={pending > 0 ? 'text-red-600' : 'text-emerald-600'}>Pending Dues</span>
-          </p>
-          <p className={`text-2xl md:text-3xl font-black mt-2 ${pending > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
-            {formatCurrency(pending)}
-          </p>
-        </div>
-      </div>
-
-      {/* Alert banner if an expired transport pass has pending dues */}
-      {expiredTransportDues.length > 0 && (
-        <div className="bg-amber-50/80 border border-amber-200 p-4 rounded-2xl shadow-sm flex items-start gap-3">
-          <AlertCircle className="text-amber-600 mt-0.5 shrink-0" size={20} />
-          <div className="flex-1">
-            <h4 className="text-sm font-black text-amber-900">
-              Outstanding Transport Dues from Expired Pass ({expiredTransportDues.length})
-            </h4>
-            <p className="text-xs font-medium text-amber-800 mt-0.5">
-              Your previous boarding pass validity has expired, but the term fee remains due until paid. You can clear this balance directly from the Fee Structure table below.
-            </p>
-          </div>
-        </div>
-      )}
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-        <div className="bg-white rounded-[2.5rem] shadow-2xl overflow-hidden border border-slate-100">
-          <div className="bg-[#120c7a] px-6 py-3 flex items-center gap-3">
-            <Wallet size={20} className="text-white" />
-            <h2 className="text-white font-bold text-lg">Fee Structure</h2>
-            {visibleYear ? (
-              <span className="ml-auto text-[10px] font-bold bg-white/15 text-white px-2.5 py-1 rounded-full uppercase tracking-widest">{visibleYear} only</span>
-            ) : null}
-          </div>
-          {visibleYear && targetYear && yearStart(visibleYear) < yearStart(targetYear) ? (
-            <p className="px-6 pt-3 text-[11px] font-semibold text-amber-600">
-              Showing {visibleYear} dues only — clear them to unlock {targetYear}.
-            </p>
-          ) : null}
-          {visibleFeeConfigs.length === 0 ? (
-            <div className="py-12 text-center">
-              <IndianRupee size={36} className="mx-auto text-slate-200 mb-2" />
-              <p className="text-sm font-medium text-slate-400">No fee structure configured.</p>
+        {toast && (
+          <div className={`fixed top-6 right-6 z-[200] max-w-md animate-in slide-in-from-right-2 fade-in duration-300 ${toast.type === "success" ? "bg-emerald-50 border-emerald-200 text-emerald-800" :
+            toast.type === "error" ? "bg-red-50 border-red-200 text-red-800" :
+              "bg-amber-50 border-amber-200 text-amber-800"
+            } border-2 rounded-2xl px-5 py-4 shadow-2xl flex items-start gap-3`}>
+            <div className={`p-1 rounded-full ${toast.type === "success" ? "bg-emerald-100" :
+              toast.type === "error" ? "bg-red-100" : "bg-amber-100"
+              }`}>
+              {toast.type === "success" ? <CheckCircle2 size={18} className="text-emerald-600" /> :
+                toast.type === "error" ? <Ban size={18} className="text-red-600" /> :
+                  <AlertCircle size={18} className="text-amber-600" />}
             </div>
-          ) : (
-            <div className="p-6">
-              <div className="overflow-x-auto">
-              <table className="w-full border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200">
-                    <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200">Academic Year</th>
-                    <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200">Sem</th>
-                    <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200">Fee Head</th>
-                    <th className="px-4 py-3 text-center text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200">Amount</th>
-                    <th className="px-3 py-3 text-center text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200 w-16">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {groupedFeeConfigs.flatMap((yearGroup) => {
-                    const totalYearRows = yearGroup.semGroups.reduce((s, sg) => s + sg.rows.length + (sg.rows.length > 1 ? 1 : 0), 0);
-                    let yearRowIdx = 0;
-                    return yearGroup.semGroups.flatMap((semGroup) => {
-                      const isFirstYearRow = yearRowIdx === 0;
-                      
-                      // Calculate semester totals & payments
-                      let semTotal = 0;
-                      let semPaid = 0;
-                      semGroup.rows.forEach(r => {
-                        const headAmt = Number(r.amount) || 0;
-                        const rawPaid = paidForHead(r);
-                        semTotal += headAmt;
-                        semPaid += Math.min(headAmt, rawPaid);
-                      });
-                      const semRemaining = Math.max(0, semTotal - semPaid);
+            <p className="text-sm font-semibold flex-1">{toast.message}</p>
+            <button onClick={() => setToast(null)} className="p-1 hover:bg-black/5 rounded-lg shrink-0">
+              <X size={16} />
+            </button>
+          </div>
+        )}
 
-                      const rows = semGroup.rows.map((cfg, idx) => {
-                        const paidForThisHead = paidForHead(cfg);
-                        const remainingForThisHead = Math.max(0, Number(cfg.amount) - paidForThisHead);
-                        const isFullyPaid = remainingForThisHead === 0;
-                        const isPartiallyPaid = paidForThisHead > 0 && remainingForThisHead > 0;
-
-                        const tr = (
-                          <tr key={cfg.id || idx} className="hover:bg-slate-50 transition-colors">
-                            {isFirstYearRow && idx === 0 ? (
-                              <td className="px-4 py-3 text-xs font-bold text-slate-600 align-top border border-slate-200" rowSpan={totalYearRows}>{yearGroup.academicYear}</td>
-                            ) : null}
-                            {idx === 0 ? (
-                              <td className="px-4 py-3 text-xs font-bold text-slate-600 align-top border border-slate-200" rowSpan={semGroup.rows.length}>{semGroup.semester}</td>
-                            ) : null}
-                            <td
-                              className={`px-4 py-3 text-sm font-bold border border-slate-200 transition-all ${
-                                isFullyPaid
-                                  ? "text-slate-400 cursor-default"
-                                  : "text-slate-700 cursor-pointer hover:text-[#120c7a] hover:bg-blue-50/30"
-                              }`}
-                              onClick={() => {
-                                if (!isFullyPaid) {
-                                  setPayModal({ open: true, feeHead: cfg.head || 'Fee', academicYear: cfg.academicYear || '', amount: String(remainingForThisHead), maxAmount: remainingForThisHead });
-                                }
-                              }}
-                            >
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span>{cfg.head || 'Fee'}</span>
-                                {cfg.isOpeningDue && (
-                                  <span className="inline-flex items-center text-[10px] font-black text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                                    Previous Year Due ({cfg.academicYear})
-                                  </span>
-                                )}
-                                {cfg._transport && (
-                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 bg-sky-50 px-2 py-0.5 rounded-full border border-sky-200">
-                                    <Bus size={10} />
-                                    {cfg.routeName || 'Transport'}
-                                  </span>
-                                )}
-                                {cfg.isReleasedWithDue && (
-                                  <span className="inline-flex items-center text-[10px] font-black text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                                    Seat Released • Balance Due
-                                  </span>
-                                )}
-                                {cfg.isExpired && !cfg.isReleasedWithDue && !isFullyPaid && (
-                                  <span className="inline-flex items-center text-[10px] font-black text-rose-700 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-200">
-                                    Pass Expired • Due Pending
-                                  </span>
-                                )}
-                                {cfg.isExpired && isFullyPaid && (
-                                  <span className="inline-flex items-center text-[10px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full border border-slate-200">
-                                    Expired Pass (Settled)
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                            <td
-                              className={`px-4 py-3 text-right text-sm font-black border border-slate-200 transition-all ${
-                                isFullyPaid
-                                  ? "text-emerald-600 cursor-default font-bold"
-                                  : "text-slate-700 cursor-pointer hover:text-[#120c7a] hover:bg-blue-50/30"
-                              }`}
-                              onClick={() => {
-                                if (!isFullyPaid) {
-                                  setPayModal({ open: true, feeHead: cfg.head || 'Fee', academicYear: cfg.academicYear || '', amount: String(remainingForThisHead), maxAmount: remainingForThisHead });
-                                }
-                              }}
-                            >
-                              {isFullyPaid ? (
-                                <div className="flex flex-col items-end gap-0.5">
-                                  <span className="font-black text-[#120c7a]">{formatCurrency(cfg.amount)}</span>
-                                  <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-200">Paid</span>
-                                </div>
-                              ) : isPartiallyPaid ? (
-                                <div className="flex flex-col items-end gap-0.5">
-                                  <span className="font-black text-amber-600">{formatCurrency(remainingForThisHead)} <span className="text-[9px] font-bold text-amber-600 uppercase">Due</span></span>
-                                  <span className="text-[9px] text-slate-400 font-semibold">Total: {formatCurrency(cfg.amount)} (Paid: {formatCurrency(paidForThisHead)})</span>
-                                </div>
-                              ) : (
-                                formatCurrency(cfg.amount)
-                              )}
-                            </td>
-                            <td className="px-3 py-3 text-center border border-slate-200">
-                              {isFullyPaid ? null : (
-                                <input
-                                  type="checkbox"
-                                  checked={selectedHeads.some(s => s.id === cfg.id)}
-                                  onChange={(e) => handleToggleHead(cfg, remainingForThisHead, yearGroup.academicYear, semGroup.semester, e.target.checked)}
-                                  className="w-4 h-4 text-[#120c7a] rounded border-slate-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
-                                  title={`Select ${cfg.head} (Due: ${formatCurrency(remainingForThisHead)})`}
-                                />
-                              )}
-                            </td>
-                          </tr>
-                        );
-                        return tr;
-                      });
-                      if (semGroup.rows.length > 1) {
-                        const isSemFullyPaid = semRemaining === 0;
-                        const isSemPartiallyPaid = semPaid > 0 && semRemaining > 0;
-                        rows.push(
-                          <tr key={`sem-total-${yearGroup.key}-${semGroup.key}`} className="bg-blue-50/50">
-                            <td className="px-4 py-3 text-[10px] font-bold text-blue-600 text-right border border-slate-200">Sem Total</td>
-                            <td className="px-4 py-3 border border-slate-200" />
-                            <td className="px-4 py-3 text-right text-xs font-black text-blue-700 border border-slate-200">
-                              {isSemFullyPaid ? (
-                                <div className="flex flex-col items-end gap-0.5">
-                                  <span className="font-black text-emerald-700">{formatCurrency(semTotal)}</span>
-                                  <span className="text-emerald-600 text-[10px] font-bold">Paid</span>
-                                </div>
-                              ) : isSemPartiallyPaid ? (
-                                <div className="flex flex-col items-end gap-0.5">
-                                  <span className="font-black text-blue-700">{formatCurrency(semRemaining)} <span className="text-[9px] font-bold text-blue-600 uppercase">Due</span></span>
-                                  <span className="text-[9px] text-blue-400 font-semibold">Total: {formatCurrency(semTotal)} (Paid: {formatCurrency(semPaid)})</span>
-                                </div>
-                              ) : (
-                                formatCurrency(semTotal)
-                              )}
-                            </td>
-                            <td className="border border-slate-200" />
-                          </tr>
-                        );
-                      }
-                      yearRowIdx += semGroup.rows.length;
-                      return rows;
-                    });
-                  })}
-                  <tr className="bg-slate-50">
-                    <td colSpan={3} className="px-4 py-3 text-sm font-black text-slate-800 border border-slate-200">Outstanding Total</td>
-                    <td className="px-4 py-3 text-right text-sm font-black text-[#120c7a] border border-slate-200">
-                      {pending === 0 ? (
-                        <span className="text-emerald-600">All Fees Paid</span>
-                      ) : totalPaid > 0 ? (
-                        <div className="flex flex-col items-end">
-                          <span>{formatCurrency(pending)}</span>
-                          <span className="text-[9px] text-slate-400 font-semibold">Total Config: {formatCurrency(totalFee)}</span>
-                        </div>
-                      ) : (
-                        formatCurrency(pending)
-                      )}
-                    </td>
-                    <td className="border border-slate-200" />
-                  </tr>
-                </tbody>
-              </table>
-              </div>
-
-              {/* Selected Heads Checkout / Partial Payment Card */}
-              {selectedHeads.length > 0 && (
-                <div className="mt-6 bg-gradient-to-br from-blue-50/90 via-indigo-50/50 to-slate-50 border-2 border-[#120c7a]/20 rounded-2xl p-5 shadow-lg space-y-4 animate-in fade-in zoom-in-95 duration-200">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-blue-200/60 pb-3">
-                    <div className="flex items-center gap-2">
-                      <div className="w-8 h-8 rounded-xl bg-[#120c7a] text-white flex items-center justify-center shadow-md">
-                        <IndianRupee size={16} />
-                      </div>
-                      <div>
-                        <h4 className="font-extrabold text-slate-800 text-sm">Pay Selected Dues ({selectedHeads.length} Selected)</h4>
-                        <p className="text-[11px] text-slate-500 font-medium">Select one or more fee heads to pay together with custom partial payment</p>
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => { setSelectedHeads([]); setCustomPayAmount(""); }}
-                      className="text-xs font-bold text-slate-500 hover:text-red-600 px-2.5 py-1 rounded-lg hover:bg-red-50 transition-colors"
-                    >
-                      Clear Selection
-                    </button>
-                  </div>
-
-                  {/* Selected heads list & amount adjustment */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">
-                        Paying Amount (₹)
-                      </label>
-                      <div className="relative">
-                        <IndianRupee size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                        <input
-                          type="number"
-                          value={customPayAmount}
-                          onChange={(e) => {
-                            let val = e.target.value;
-                            const maxDue = selectedHeads.reduce((s, h) => s + h.due, 0);
-                            if (val !== "") {
-                              const num = Number(val);
-                              if (maxDue > 0 && num > maxDue) {
-                                val = String(maxDue);
-                                setError(`Amount cannot exceed selected dues of ${formatCurrency(maxDue)}`);
-                              } else {
-                                setError("");
-                              }
-                            }
-                            setCustomPayAmount(val);
-                          }}
-                          min="1"
-                          max={selectedHeads.reduce((s, h) => s + h.due, 0) || undefined}
-                          className="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl font-black text-slate-800 outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] transition-all text-base"
-                          placeholder="Enter amount to pay"
-                        />
-                      </div>
-                      <p className="text-[10px] text-slate-400 mt-1">
-                        Total Due of Selected Heads: <span className="font-bold text-slate-700">{formatCurrency(selectedHeads.reduce((s, h) => s + h.due, 0))}</span>
-                      </p>
-                    </div>
-
-                    <div className="flex items-end gap-2.5">
-                      <button
-                        type="button"
-                        onClick={handlePrintDueDemandBill}
-                        className="py-3 px-4 bg-white border-2 border-[#120c7a] text-[#120c7a] hover:bg-blue-50/50 text-xs sm:text-sm font-black rounded-xl transition-all flex items-center justify-center gap-1.5 shadow-xs cursor-pointer shrink-0"
-                        title="Print official single sheet demand voucher for selected dues"
-                      >
-                        <Printer size={16} />
-                        <span className="hidden sm:inline">Print Due Bill (Single Sheet)</span>
-                        <span className="sm:hidden">Print Bill</span>
-                      </button>
-                      <button
-                        onClick={handleMultiHeadPay}
-                        disabled={processing || !customPayAmount || Number(customPayAmount) <= 0}
-                        className="flex-1 py-3 bg-[#120c7a] text-white text-sm font-black rounded-xl hover:bg-blue-900 disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-lg shadow-[#120c7a]/25 cursor-pointer"
-                      >
-                        {processing ? <Loader2 size={18} className="animate-spin" /> : <ExternalLink size={18} />}
-                        Pay {customPayAmount ? formatCurrency(Number(customPayAmount)) : ""} via HDFC SmartGateway
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Allocation breakdown preview */}
-                  {computedAllocations.length > 0 && (
-                    <div className="bg-white/80 border border-blue-200/80 rounded-xl p-3.5 space-y-2">
-                      <p className="text-xs font-extrabold text-blue-900 flex items-center justify-between border-b border-blue-100 pb-1.5">
-                        <span>Allocation across checked heads:</span>
-                        <span className="text-emerald-700 font-mono">Paying: {formatCurrency(Number(customPayAmount) || 0)}</span>
-                      </p>
-                      <div className="space-y-1.5">
-                        {computedAllocations.map((alloc, idx) => (
-                          <div key={alloc.id || idx} className="flex items-center justify-between text-xs text-slate-700 bg-slate-50/60 px-3 py-1.5 rounded-lg border border-slate-100">
-                            <span className="font-semibold">{idx + 1}. {alloc.head} (Due: {formatCurrency(alloc.due)}):</span>
-                            <span className="font-mono text-right">
-                              <span className="text-emerald-700 font-bold">{formatCurrency(alloc.allocatedAmount)}</span>
-                              {alloc.balanceDueAfter > 0 ? (
-                                <span className="text-amber-600 font-bold ml-2 bg-amber-50 px-2 py-0.5 rounded border border-amber-200 text-[10px]">
-                                  {formatCurrency(alloc.balanceDueAfter)} will remain Due
-                                </span>
-                              ) : (
-                                <span className="text-emerald-600 font-bold ml-2 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 text-[10px]">
-                                  Fully Settled ✓
-                                </span>
-                              )}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
+        <div className={`grid grid-cols-1 ${totalConcession > 0 ? 'sm:grid-cols-4' : 'sm:grid-cols-3'} gap-4`}>
+          <div className="bg-white rounded-2xl shadow-lg border border-slate-100 p-6">
+            <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Total Fee</p>
+            <p className="text-2xl md:text-3xl font-black text-[#120c7a] mt-2">{formatCurrency(totalFee)}</p>
+          </div>
+          {totalConcession > 0 && (
+            <div className="bg-white rounded-2xl shadow-lg border border-purple-200 bg-purple-50/20 p-6">
+              <p className="text-xs font-bold text-purple-600 uppercase tracking-widest flex items-center gap-1.5">
+                <Percent size={14} className="text-purple-600" />
+                <span>Scholarship / Concession</span>
+              </p>
+              <p className="text-2xl md:text-3xl font-black text-purple-700 mt-2">{formatCurrency(totalConcession)}</p>
             </div>
           )}
+          <div className="bg-white rounded-2xl shadow-lg border border-slate-100 p-6">
+            <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Total Paid</p>
+            <p className="text-2xl md:text-3xl font-black text-emerald-600 mt-2">{formatCurrency(totalPaid)}</p>
+          </div>
+          <div className={`rounded-2xl shadow-lg border p-6 ${pending > 0 ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-200'}`}>
+            <p className="text-xs font-bold uppercase tracking-widest flex items-center gap-2">
+              <AlertCircle size={14} className={pending > 0 ? 'text-red-500' : 'text-emerald-500'} />
+              <span className={pending > 0 ? 'text-red-600' : 'text-emerald-600'}>Pending Dues</span>
+            </p>
+            <p className={`text-2xl md:text-3xl font-black mt-2 ${pending > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+              {formatCurrency(pending)}
+            </p>
+          </div>
         </div>
 
-        <div className="bg-white rounded-[2.5rem] shadow-2xl overflow-hidden border border-slate-100">
-          <div className="bg-[#120c7a] px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        {/* Concession / Scholarship Alert Banner */}
+        {totalConcession > 0 && (
+          <div className="bg-gradient-to-r from-purple-50 via-indigo-50 to-purple-50 border border-purple-200 p-4 rounded-2xl shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <Receipt size={20} className="text-white" />
-              <h2 className="text-white font-bold text-lg">Payment History</h2>
+              <div className="w-10 h-10 rounded-xl bg-purple-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                <Percent size={18} />
+              </div>
+              <div>
+                <h4 className="text-sm font-black text-purple-950">
+                  Institutional Fee Concession / Scholarship Applied: {formatCurrency(totalConcession)}
+                </h4>
+                <p className="text-xs text-purple-800 mt-0.5 font-medium">
+                  Schemes: {approvedConcessions.map(c => `${c.type}${c.feeHead ? ` (${c.feeHead})` : ''}${c.academicYear && c.academicYear !== 'ALL' ? ` [AY ${c.academicYear}]` : ''}`).join(', ')} • Automatically deducted from your payable balance.
+                </p>
+              </div>
             </div>
-            {selectedHistoryPayments.length > 0 && (
+            {approvedConcessions.some(c => c.documentUrl) && (
               <button
                 type="button"
-                onClick={handlePrintConsolidatedHistory}
-                className="px-4 py-1.5 bg-white text-[#120c7a] hover:bg-blue-50 text-xs font-black rounded-xl transition-all flex items-center gap-1.5 shadow-sm cursor-pointer"
-                title="Print consolidated receipt for selected payments on single sheet"
+                onClick={() => {
+                  const docC = approvedConcessions.find(c => c.documentUrl);
+                  setViewProofDocModal({ open: true, url: docC.documentUrl, name: docC.documentName || "Sanction Order", type: docC.documentType });
+                }}
+                className="px-3.5 py-1.5 bg-white border border-purple-200 text-purple-700 hover:bg-purple-100 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all w-fit shadow-xs cursor-pointer"
               >
-                <Printer size={14} />
-                <span>Print Consolidated Receipt ({selectedHistoryPayments.length} Selected)</span>
+                <Paperclip size={13} /> View Attached Sanction Order
               </button>
             )}
           </div>
-          {allHistoryPayments.length === 0 ? (
-            <div className="py-12 text-center">
-              <Receipt size={36} className="mx-auto text-slate-200 mb-2" />
-              <p className="text-sm font-medium text-slate-400">No payments recorded.</p>
+        )}
+
+        {/* Alert banner if an expired transport pass has pending dues */}
+        {expiredTransportDues.length > 0 && (
+          <div className="bg-amber-50/80 border border-amber-200 p-4 rounded-2xl shadow-sm flex items-start gap-3">
+            <AlertCircle className="text-amber-600 mt-0.5 shrink-0" size={20} />
+            <div className="flex-1">
+              <h4 className="text-sm font-black text-amber-900">
+                Outstanding Transport Dues from Expired Pass ({expiredTransportDues.length})
+              </h4>
+              <p className="text-xs font-medium text-amber-800 mt-0.5">
+                Your previous boarding pass validity has expired, but the term fee remains due until paid. You can clear this balance directly from the Fee Structure table below.
+              </p>
             </div>
-          ) : (
-            <div className="p-6">
-              <div className="overflow-x-auto">
-              <table className="w-full border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200">
-                    <th className="px-3 py-3 text-center w-10">
-                      <input
-                        type="checkbox"
-                        checked={
-                          allHistoryPayments.filter(isSuccessfulPayment).length > 0 &&
-                          selectedHistoryPayments.length === allHistoryPayments.filter(isSuccessfulPayment).length
-                        }
-                        onChange={(e) => handleSelectAllHistoryPayments(e.target.checked)}
-                        className="w-4 h-4 text-[#120c7a] rounded border-slate-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
-                        title="Select All Paid Receipts"
-                      />
-                    </th>
-                    <th className="px-3 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest">Date</th>
-                    <th className="px-3 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest">Receipt / Order</th>
-                    <th className="px-3 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest">Head</th>
-                    <th className="px-3 py-3 text-right text-[10px] font-black text-slate-400 uppercase tracking-widest">Amount</th>
-                    <th className="px-3 py-3 text-center text-[10px] font-black text-slate-400 uppercase tracking-widest">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {allHistoryPayments.map((p, i) => {
-                    const isPaid = isSuccessfulPayment(p);
-                    const st = isPaid ? PAYMENT_STATUS.SUCCESS : (PAYMENT_STATUS[p.status] || PAYMENT_STATUS.PENDING);
-                    const effDate = getEffectivePaymentDate(p);
-                    const isAppPayment = Boolean(
-                      p._source === "Application" ||
-                      p.isApplicationFee === true ||
-                      p.source === "admission_enquiry" ||
-                      (typeof p.id === "string" && p.id.startsWith("enq_pay_")) ||
-                      (typeof p.receiptNo === "string" && p.receiptNo.startsWith("REC-APP-")) ||
-                      (typeof p.orderId === "string" && p.orderId.startsWith("APP "))
-                    );
-                    const isNetkampus = Boolean(
-                      p.isLegacySettlement ||
-                      p.settlementSource === "Netkampus" ||
-                      (p.mode || "").toLowerCase().includes("netkampus") ||
-                      (p.remarks || "").toLowerCase().includes("netkampus")
-                    );
-                    const pKey = p.id || p.orderId || p.receiptNo;
-                    return (
-                      <tr key={p.id || i} className="hover:bg-slate-50 transition-colors">
-                        <td className="px-3 py-3 text-center">
-                          {isPaid && !isNetkampus ? (
-                            <input
-                              type="checkbox"
-                              checked={selectedHistoryPayments.includes(pKey)}
-                              onChange={() => handleToggleSelectHistoryPayment(pKey)}
-                              className="w-4 h-4 text-[#120c7a] rounded border-slate-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
-                              title="Select for Consolidated Print"
-                            />
-                          ) : null}
-                        </td>
-                        <td className="px-3 py-3 text-xs font-bold text-slate-600">
-                          <span className="block">{formatDate(effDate)}</span>
-                          {effDate && <span className="text-[10px] text-slate-400">{formatTime(effDate)}</span>}
-                        </td>
-                        <td className="px-3 py-3">
-                          {isNetkampus ? (
-                            <div>
-                              <span className="px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-md text-[10px] font-black inline-block">
-                                Settled by Netkampus
-                              </span>
-                              {(p.refNo || p.transactionId) && (
-                                <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
-                                  Txn: {p.refNo || p.transactionId}
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            <>
-                              <span className="text-xs font-mono font-bold text-slate-700 block">{normalizeStandardReceiptNo(p.receiptNo || p.orderId, p.academicYear, p.paymentDate || p.createdAt, studentData?.regNo || studentData?.examNumber) || '-'}</span>
-                              {p.gatewayResponse?.rrn && (
-                                <span className="text-[10px] text-slate-400 font-mono">RRN: {p.gatewayResponse.rrn}</span>
-                              )}
-                              {isAppPayment && (
-                                <span className="text-[9px] font-bold text-blue-500 block">Application</span>
-                              )}
-                            </>
-                          )}
-                        </td>
-                        <td className="px-3 py-3 text-xs font-bold text-slate-600">{p.feeHead || '-'}</td>
-                        <td className="px-3 py-3 text-right text-xs font-black text-slate-700">
-                          {isPaid
-                            ? formatCurrency(p.chargedAmount || p.amount)
-                            : formatCurrency(p.amount)}
-                        </td>
-                        <td className="px-3 py-3 text-center">
-                          {p.status === "PENDING" ? (
-                            <div className="flex items-center justify-center gap-2">
-                              <span className={`text-[10px] font-bold px-2 py-1 rounded-full ${st.bg} ${st.color} ${st.border} border inline-flex items-center gap-1`}>
-                                <Clock size={10} />
-                                {st.label}
-                              </span>
-                              <button
-                                onClick={() => verifyPaymentOnReturn(p.orderId)}
-                                className="p-1 hover:bg-amber-100 rounded text-slate-500 hover:text-amber-700 transition-all flex items-center justify-center hover:rotate-180 duration-300"
-                                title="Verify Status"
-                              >
-                                <RefreshCw size={14} />
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="flex items-center justify-center gap-2">
-                              <span className={`text-[10px] font-bold px-2 py-1 rounded-full ${isNetkampus ? "bg-purple-50 text-purple-700 border-purple-200 border" : `${st.bg} ${st.color} ${st.border} border`}`}>
-                                {isNetkampus ? "Settled by Netkampus" : st.label}
-                              </span>
-                              {isPaid && !isNetkampus && (
-                                <button
-                                  onClick={() => setReceiptModal({ open: true, payment: p })}
-                                  className="p-1 hover:bg-slate-100 rounded text-slate-500 hover:text-[#120c7a] transition-all"
-                                  title="Print Receipt"
-                                >
-                                  <Receipt size={14} />
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+          <div className="bg-white rounded-[2.5rem] shadow-2xl overflow-hidden border border-slate-100">
+            <div className="bg-[#120c7a] px-6 py-3 flex items-center gap-3">
+              <Wallet size={20} className="text-white" />
+              <h2 className="text-white font-bold text-lg">Fee Structure</h2>
+              {visibleYear ? (
+                <span className="ml-auto text-[10px] font-bold bg-white/15 text-white px-2.5 py-1 rounded-full uppercase tracking-widest">{visibleYear} only</span>
+              ) : null}
+            </div>
+            {visibleYear && targetYear && yearStart(visibleYear) < yearStart(targetYear) ? (
+              <p className="px-6 pt-3 text-[11px] font-semibold text-amber-600">
+                Showing {visibleYear} dues only — clear them to unlock {targetYear}.
+              </p>
+            ) : null}
+            {visibleFeeConfigs.length === 0 ? (
+              <div className="py-12 text-center">
+                <IndianRupee size={36} className="mx-auto text-slate-200 mb-2" />
+                <p className="text-sm font-medium text-slate-400">No fee structure configured.</p>
               </div>
+            ) : (
+              <div className="p-6">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200">
+                        <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200">Academic Year</th>
+                        <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200">Sem</th>
+                        <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200">Fee Head</th>
+                        <th className="px-4 py-3 text-center text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200">Amount</th>
+                        <th className="px-3 py-3 text-center text-[10px] font-black text-slate-400 uppercase tracking-widest border border-slate-200 w-16">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {groupedFeeConfigs.flatMap((yearGroup) => {
+                        const totalYearRows = yearGroup.semGroups.reduce((s, sg) => s + sg.rows.length + (sg.rows.length > 1 ? 1 : 0), 0);
+                        let yearRowIdx = 0;
+                        return yearGroup.semGroups.flatMap((semGroup) => {
+                          const isFirstYearRow = yearRowIdx === 0;
+
+                          // Calculate semester totals & payments
+                          let semTotal = 0;
+                          let semPaid = 0;
+                          let semConcession = 0;
+                          semGroup.rows.forEach(r => {
+                            const headAmt = Number(r.amount) || 0;
+                            const rawPaid = paidForHead(r);
+                            const rawConc = concessionByConfigId.get(r.id) || 0;
+                            semTotal += headAmt;
+                            semPaid += Math.min(headAmt, rawPaid);
+                            semConcession += Math.min(Math.max(0, headAmt - Math.min(headAmt, rawPaid)), rawConc);
+                          });
+                          const semRemaining = Math.max(0, semTotal - semPaid - semConcession);
+
+                          const rows = semGroup.rows.map((cfg, idx) => {
+                            const paidForThisHead = paidForHead(cfg);
+                            const concessionForThisHead = concessionByConfigId.get(cfg.id) || 0;
+                            const remainingForThisHead = Math.max(0, Number(cfg.amount) - paidForThisHead - concessionForThisHead);
+                            const isFullyPaid = remainingForThisHead === 0;
+                            const isWaivedFull = isFullyPaid && concessionForThisHead > 0;
+                            const isPartiallyPaid = (paidForThisHead > 0 || concessionForThisHead > 0) && remainingForThisHead > 0;
+
+                            const tr = (
+                              <tr key={cfg.id || idx} className="hover:bg-slate-50 transition-colors">
+                                {isFirstYearRow && idx === 0 ? (
+                                  <td className="px-4 py-3 text-xs font-bold text-slate-600 align-top border border-slate-200" rowSpan={totalYearRows}>{yearGroup.academicYear}</td>
+                                ) : null}
+                                {idx === 0 ? (
+                                  <td className="px-4 py-3 text-xs font-bold text-slate-600 align-top border border-slate-200" rowSpan={semGroup.rows.length}>{semGroup.semester}</td>
+                                ) : null}
+                                <td
+                                  className={`px-4 py-3 text-sm font-bold border border-slate-200 transition-all ${isFullyPaid
+                                    ? "text-slate-400 cursor-default"
+                                    : "text-slate-700 cursor-pointer hover:text-[#120c7a] hover:bg-blue-50/30"
+                                    }`}
+                                  onClick={() => {
+                                    if (!isFullyPaid) {
+                                      setPayModal({ open: true, feeHead: cfg.head || 'Fee', academicYear: cfg.academicYear || '', amount: String(remainingForThisHead), maxAmount: remainingForThisHead });
+                                    }
+                                  }}
+                                >
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span>{cfg.head || 'Fee'}</span>
+                                    {cfg.isOpeningDue && (
+                                      <span className="inline-flex items-center text-[10px] font-black text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                                        Previous Year Due ({cfg.academicYear})
+                                      </span>
+                                    )}
+                                    {cfg._transport && (
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 bg-sky-50 px-2 py-0.5 rounded-full border border-sky-200">
+                                        <Bus size={10} />
+                                        {cfg.routeName || 'Transport'}
+                                      </span>
+                                    )}
+                                    {cfg.isReleasedWithDue && (
+                                      <span className="inline-flex items-center text-[10px] font-black text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                                        Seat Released • Balance Due
+                                      </span>
+                                    )}
+                                    {cfg.isExpired && !cfg.isReleasedWithDue && !isFullyPaid && (
+                                      <span className="inline-flex items-center text-[10px] font-black text-rose-700 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-200">
+                                        Pass Expired • Due Pending
+                                      </span>
+                                    )}
+                                    {cfg.isExpired && isFullyPaid && (
+                                      <span className="inline-flex items-center text-[10px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full border border-slate-200">
+                                        Expired Pass (Settled)
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td
+                                  className={`px-4 py-3 text-right text-sm font-black border border-slate-200 transition-all ${isFullyPaid
+                                    ? "text-emerald-600 cursor-default font-bold"
+                                    : "text-slate-700 cursor-pointer hover:text-[#120c7a] hover:bg-blue-50/30"
+                                    }`}
+                                  onClick={() => {
+                                    if (!isFullyPaid) {
+                                      setPayModal({ open: true, feeHead: cfg.head || 'Fee', academicYear: cfg.academicYear || '', amount: String(remainingForThisHead), maxAmount: remainingForThisHead });
+                                    }
+                                  }}
+                                >
+                                  {isFullyPaid ? (
+                                    <div className="flex flex-col items-end gap-0.5">
+                                      <span className="font-black text-[#120c7a]">{formatCurrency(cfg.amount)}</span>
+                                      {isWaivedFull ? (
+                                        <span className="inline-flex items-center gap-1 bg-purple-50 text-purple-700 text-[10px] font-bold px-2 py-0.5 rounded-full border border-purple-200">
+                                          Waived{paidForThisHead > 0 ? ` (Paid ${formatCurrency(paidForThisHead)})` : ""}
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-200">Paid</span>
+                                      )}
+                                    </div>
+                                  ) : isPartiallyPaid ? (
+                                    <div className="flex flex-col items-end gap-0.5">
+                                      <span className="font-black text-amber-600">{formatCurrency(remainingForThisHead)} <span className="text-[9px] font-bold text-amber-600 uppercase">Due</span></span>
+                                      <span className="text-[9px] text-slate-400 font-semibold">
+                                        Total: {formatCurrency(cfg.amount)}
+                                        {paidForThisHead > 0 ? ` (Paid: ${formatCurrency(paidForThisHead)})` : ""}
+                                        {concessionForThisHead > 0 ? ` (Waived: ${formatCurrency(concessionForThisHead)})` : ""}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    formatCurrency(cfg.amount)
+                                  )}
+                                </td>
+                                <td className="px-3 py-3 text-center border border-slate-200">
+                                  {isFullyPaid ? null : (
+                                    <input
+                                      type="checkbox"
+                                      checked={selectedHeads.some(s => s.id === cfg.id)}
+                                      onChange={(e) => handleToggleHead(cfg, remainingForThisHead, yearGroup.academicYear, semGroup.semester, e.target.checked)}
+                                      className="w-4 h-4 text-[#120c7a] rounded border-slate-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
+                                      title={`Select ${cfg.head} (Due: ${formatCurrency(remainingForThisHead)})`}
+                                    />
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                            return tr;
+                          });
+                          if (semGroup.rows.length > 1) {
+                            const isSemFullyPaid = semRemaining === 0;
+                            const isSemWaivedFull = isSemFullyPaid && semConcession > 0;
+                            const isSemPartiallyPaid = (semPaid > 0 || semConcession > 0) && semRemaining > 0;
+                            rows.push(
+                              <tr key={`sem-total-${yearGroup.key}-${semGroup.key}`} className="bg-blue-50/50">
+                                <td className="px-4 py-3 text-[10px] font-bold text-blue-600 text-right border border-slate-200">Sem Total</td>
+                                <td className="px-4 py-3 border border-slate-200" />
+                                <td className="px-4 py-3 text-right text-xs font-black text-blue-700 border border-slate-200">
+                                  {isSemFullyPaid ? (
+                                    <div className="flex flex-col items-end gap-0.5">
+                                      <span className="font-black text-emerald-700">{formatCurrency(semTotal)}</span>
+                                      {isSemWaivedFull ? (
+                                        <span className="text-purple-700 text-[10px] font-bold">Waived</span>
+                                      ) : (
+                                        <span className="text-emerald-600 text-[10px] font-bold">Paid</span>
+                                      )}
+                                    </div>
+                                  ) : isSemPartiallyPaid ? (
+                                    <div className="flex flex-col items-end gap-0.5">
+                                      <span className="font-black text-blue-700">{formatCurrency(semRemaining)} <span className="text-[9px] font-bold text-blue-600 uppercase">Due</span></span>
+                                      <span className="text-[9px] text-blue-400 font-semibold">
+                                        Total: {formatCurrency(semTotal)}
+                                        {semPaid > 0 ? ` (Paid: ${formatCurrency(semPaid)})` : ""}
+                                        {semConcession > 0 ? ` (Waived: ${formatCurrency(semConcession)})` : ""}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    formatCurrency(semTotal)
+                                  )}
+                                </td>
+                                <td className="border border-slate-200" />
+                              </tr>
+                            );
+                          }
+                          yearRowIdx += semGroup.rows.length;
+                          return rows;
+                        });
+                      })}
+                      <tr className="bg-slate-50">
+                        <td colSpan={3} className="px-4 py-3 text-sm font-black text-slate-800 border border-slate-200">Outstanding Total</td>
+                        <td className="px-4 py-3 text-right text-sm font-black text-[#120c7a] border border-slate-200">
+                          {pending === 0 ? (
+                            <span className="text-emerald-600">All Fees Paid</span>
+                          ) : totalPaid > 0 ? (
+                            <div className="flex flex-col items-end">
+                              <span>{formatCurrency(pending)}</span>
+                              <span className="text-[9px] text-slate-400 font-semibold">Total Config: {formatCurrency(totalFee)}</span>
+                            </div>
+                          ) : (
+                            formatCurrency(pending)
+                          )}
+                        </td>
+                        <td className="border border-slate-200" />
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Selected Heads Checkout / Partial Payment Card */}
+                {selectedHeads.length > 0 && (
+                  <div className="mt-6 bg-gradient-to-br from-blue-50/90 via-indigo-50/50 to-slate-50 border-2 border-[#120c7a]/20 rounded-2xl p-5 shadow-lg space-y-4 animate-in fade-in zoom-in-95 duration-200">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-blue-200/60 pb-3">
+                      <div className="flex items-center gap-2">
+                        <div className="w-8 h-8 rounded-xl bg-[#120c7a] text-white flex items-center justify-center shadow-md">
+                          <IndianRupee size={16} />
+                        </div>
+                        <div>
+                          <h4 className="font-extrabold text-slate-800 text-sm">Pay Selected Dues ({selectedHeads.length} Selected)</h4>
+                          <p className="text-[11px] text-slate-500 font-medium">Select one or more fee heads to pay together with custom partial payment</p>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => { setSelectedHeads([]); setCustomPayAmount(""); }}
+                        className="text-xs font-bold text-slate-500 hover:text-red-600 px-2.5 py-1 rounded-lg hover:bg-red-50 transition-colors"
+                      >
+                        Clear Selection
+                      </button>
+                    </div>
+
+                    {/* Selected heads list & amount adjustment */}
+                    <div className="space-y-4">
+                      <div>
+                        <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">
+                          Paying Amount (₹)
+                        </label>
+                        <div className="relative">
+                          <IndianRupee size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                          <input
+                            type="number"
+                            value={customPayAmount}
+                            onChange={(e) => {
+                              let val = e.target.value;
+                              const maxDue = selectedHeads.reduce((s, h) => s + h.due, 0);
+                              if (val !== "") {
+                                const num = Number(val);
+                                if (maxDue > 0 && num > maxDue) {
+                                  val = String(maxDue);
+                                  setError(`Amount cannot exceed selected dues of ${formatCurrency(maxDue)}`);
+                                } else {
+                                  setError("");
+                                }
+                              }
+                              setCustomPayAmount(val);
+                            }}
+                            min="1"
+                            max={selectedHeads.reduce((s, h) => s + h.due, 0) || undefined}
+                            className="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] transition-all text-sm"
+                            placeholder="Enter amount to pay"
+                          />
+                        </div>
+                        <p className="text-[10px] text-slate-400 mt-1">
+                          Total Due of Selected Heads: <span className="font-bold text-slate-700">{formatCurrency(selectedHeads.reduce((s, h) => s + h.due, 0))}</span>
+                        </p>
+                      </div>
+
+                      {/* Action Buttons: Perfectly fit inside card with standard compact size */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                        <button
+                          onClick={handleMultiHeadPay}
+                          disabled={processing || !customPayAmount || Number(customPayAmount) <= 0}
+                          className="w-full py-2.5 px-4 bg-[#120c7a] hover:bg-blue-900 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-2 shadow-md shadow-[#120c7a]/20 cursor-pointer"
+                        >
+                          {processing ? <Loader2 size={15} className="animate-spin" /> : <ExternalLink size={15} />}
+                          <span className="truncate">Pay {customPayAmount ? formatCurrency(Number(customPayAmount)) : ""}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handlePrintDueDemandBill}
+                          className="w-full py-2.5 px-4 bg-white border border-[#120c7a] text-[#120c7a] hover:bg-blue-50/50 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
+                          title="Print official single sheet demand voucher for selected dues"
+                        >
+                          <Printer size={15} />
+                          <span className="truncate">Print Due Bill</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Allocation breakdown preview */}
+                    {computedAllocations.length > 0 && (
+                      <div className="bg-white/80 border border-blue-200/80 rounded-xl p-3.5 space-y-2">
+                        <p className="text-xs font-extrabold text-blue-900 flex items-center justify-between border-b border-blue-100 pb-1.5">
+                          <span>Allocation across checked heads:</span>
+                          <span className="text-emerald-700 font-mono">Paying: {formatCurrency(Number(customPayAmount) || 0)}</span>
+                        </p>
+                        <div className="space-y-1.5">
+                          {computedAllocations.map((alloc, idx) => (
+                            <div key={alloc.id || idx} className="flex items-center justify-between text-xs text-slate-700 bg-slate-50/60 px-3 py-1.5 rounded-lg border border-slate-100">
+                              <span className="font-semibold">{idx + 1}. {alloc.head} (Due: {formatCurrency(alloc.due)}):</span>
+                              <span className="font-mono text-right">
+                                <span className="text-emerald-700 font-bold">{formatCurrency(alloc.allocatedAmount)}</span>
+                                {alloc.balanceDueAfter > 0 ? (
+                                  <span className="text-amber-600 font-bold ml-2 bg-amber-50 px-2 py-0.5 rounded border border-amber-200 text-[10px]">
+                                    {formatCurrency(alloc.balanceDueAfter)} will remain Due
+                                  </span>
+                                ) : (
+                                  <span className="text-emerald-600 font-bold ml-2 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 text-[10px]">
+                                    Fully Settled ✓
+                                  </span>
+                                )}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-[2.5rem] shadow-2xl overflow-hidden border border-slate-100">
+            <div className="bg-[#120c7a] px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <Receipt size={20} className="text-white" />
+                <h2 className="text-white font-bold text-lg">Payment History</h2>
+              </div>
+              {selectedHistoryPayments.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handlePrintConsolidatedHistory}
+                  className="px-4 py-1.5 bg-white text-[#120c7a] hover:bg-blue-50 text-xs font-black rounded-xl transition-all flex items-center gap-1.5 shadow-sm cursor-pointer"
+                  title="Print consolidated receipt for selected payments on single sheet"
+                >
+                  <Printer size={14} />
+                  <span>Print Consolidated Receipt ({selectedHistoryPayments.length} Selected)</span>
+                </button>
+              )}
             </div>
-          )}
+            {allHistoryPayments.length === 0 ? (
+              <div className="py-12 text-center">
+                <Receipt size={36} className="mx-auto text-slate-200 mb-2" />
+                <p className="text-sm font-medium text-slate-400">No payments recorded.</p>
+              </div>
+            ) : (
+              <div className="p-6">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200">
+                        <th className="px-3 py-3 text-center w-10">
+                          <input
+                            type="checkbox"
+                            checked={
+                              allHistoryPayments.filter(isSuccessfulPayment).length > 0 &&
+                              selectedHistoryPayments.length === allHistoryPayments.filter(isSuccessfulPayment).length
+                            }
+                            onChange={(e) => handleSelectAllHistoryPayments(e.target.checked)}
+                            className="w-4 h-4 text-[#120c7a] rounded border-slate-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
+                            title="Select All Paid Receipts"
+                          />
+                        </th>
+                        <th className="px-3 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest">Date</th>
+                        <th className="px-3 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest">Receipt / Order</th>
+                        <th className="px-3 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest">Head</th>
+                        <th className="px-3 py-3 text-right text-[10px] font-black text-slate-400 uppercase tracking-widest">Amount</th>
+                        <th className="px-3 py-3 text-center text-[10px] font-black text-slate-400 uppercase tracking-widest">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {allHistoryPayments.map((p, i) => {
+                        const isPaid = isSuccessfulPayment(p);
+                        const st = isPaid ? PAYMENT_STATUS.SUCCESS : (PAYMENT_STATUS[p.status] || PAYMENT_STATUS.PENDING);
+                        const effDate = getEffectivePaymentDate(p);
+                        const isAppPayment = Boolean(
+                          p._source === "Application" ||
+                          p.isApplicationFee === true ||
+                          p.source === "admission_enquiry" ||
+                          (typeof p.id === "string" && p.id.startsWith("enq_pay_")) ||
+                          (typeof p.receiptNo === "string" && p.receiptNo.startsWith("REC-APP-")) ||
+                          (typeof p.orderId === "string" && p.orderId.startsWith("APP "))
+                        );
+                        const isNetkampus = Boolean(
+                          p.isLegacySettlement ||
+                          p.settlementSource === "Netkampus" ||
+                          (p.mode || "").toLowerCase().includes("netkampus") ||
+                          (p.remarks || "").toLowerCase().includes("netkampus")
+                        );
+                        const pKey = p.id || p.orderId || p.receiptNo;
+                        return (
+                          <tr key={p.id || i} className="hover:bg-slate-50 transition-colors">
+                            <td className="px-3 py-3 text-center">
+                              {isPaid && !isNetkampus ? (
+                                <input
+                                  type="checkbox"
+                                  checked={selectedHistoryPayments.includes(pKey)}
+                                  onChange={() => handleToggleSelectHistoryPayment(pKey)}
+                                  className="w-4 h-4 text-[#120c7a] rounded border-slate-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
+                                  title="Select for Consolidated Print"
+                                />
+                              ) : null}
+                            </td>
+                            <td className="px-3 py-3 text-xs font-bold text-slate-600">
+                              <span className="block">{formatDate(effDate)}</span>
+                              {effDate && <span className="text-[10px] text-slate-400">{formatTime(effDate)}</span>}
+                            </td>
+                            <td className="px-3 py-3">
+                              {isNetkampus ? (
+                                <div>
+                                  <span className="px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-md text-[10px] font-black inline-block">
+                                    Settled by Netkampus
+                                  </span>
+                                  {(p.refNo || p.transactionId) && (
+                                    <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
+                                      Txn: {p.refNo || p.transactionId}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <>
+                                  <span className="text-xs font-mono font-bold text-slate-700 block">{normalizeStandardReceiptNo(p.receiptNo || p.orderId, p.academicYear, p.paymentDate || p.createdAt, studentData?.regNo || studentData?.examNumber) || '-'}</span>
+                                  {p.gatewayResponse?.rrn && (
+                                    <span className="text-[10px] text-slate-400 font-mono">RRN: {p.gatewayResponse.rrn}</span>
+                                  )}
+                                  {isAppPayment && (
+                                    <span className="text-[9px] font-bold text-blue-500 block">Application</span>
+                                  )}
+                                </>
+                              )}
+                            </td>
+                            <td className="px-3 py-3 text-xs font-bold text-slate-600">{p.feeHead || '-'}</td>
+                            <td className="px-3 py-3 text-right text-xs font-black text-slate-700">
+                              {isPaid
+                                ? formatCurrency(p.chargedAmount || p.amount)
+                                : formatCurrency(p.amount)}
+                            </td>
+                            <td className="px-3 py-3 text-center">
+                              {p.status === "PENDING" ? (
+                                <div className="flex items-center justify-center gap-2">
+                                  <span className={`text-[10px] font-bold px-2 py-1 rounded-full ${st.bg} ${st.color} ${st.border} border inline-flex items-center gap-1`}>
+                                    <Clock size={10} />
+                                    {st.label}
+                                  </span>
+                                  <button
+                                    onClick={() => verifyPaymentOnReturn(p.orderId)}
+                                    className="p-1 hover:bg-amber-100 rounded text-slate-500 hover:text-amber-700 transition-all flex items-center justify-center hover:rotate-180 duration-300"
+                                    title="Verify Status"
+                                  >
+                                    <RefreshCw size={14} />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-center gap-2">
+                                  <span className={`text-[10px] font-bold px-2 py-1 rounded-full ${isNetkampus ? "bg-purple-50 text-purple-700 border-purple-200 border" : `${st.bg} ${st.color} ${st.border} border`}`}>
+                                    {isNetkampus ? "Settled by Netkampus" : st.label}
+                                  </span>
+                                  {isPaid && !isNetkampus && (
+                                    <button
+                                      onClick={() => setReceiptModal({ open: true, payment: p })}
+                                      className="p-1 hover:bg-slate-100 rounded text-slate-500 hover:text-[#120c7a] transition-all"
+                                      title="Print Receipt"
+                                    >
+                                      <Receipt size={14} />
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
-      </div>
       </div>
 
       {payModal.open && (
@@ -2068,13 +2253,12 @@ export default function Fees() {
         return (
           <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[110] flex items-center justify-center p-4 animate-in fade-in duration-200">
             <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden transform animate-in zoom-in-95 duration-200">
-              <div className={`p-8 text-center ${
-                statusModal.success
-                  ? 'bg-gradient-to-b from-emerald-50 to-white'
-                  : statusModal.error?.toLowerCase().includes("pending")
-                    ? 'bg-gradient-to-b from-amber-50 to-white'
-                    : 'bg-gradient-to-b from-red-50 to-white'
-              }`}>
+              <div className={`p-8 text-center ${statusModal.success
+                ? 'bg-gradient-to-b from-emerald-50 to-white'
+                : statusModal.error?.toLowerCase().includes("pending")
+                  ? 'bg-gradient-to-b from-amber-50 to-white'
+                  : 'bg-gradient-to-b from-red-50 to-white'
+                }`}>
                 <div className="flex justify-center mb-4">
                   {statusModal.success ? (
                     <div className="p-3 bg-emerald-100 rounded-full animate-bounce">
@@ -2100,7 +2284,7 @@ export default function Fees() {
                 <div className="mt-6 bg-slate-50 border border-slate-100 rounded-2xl p-4 text-left space-y-3">
                   <div className="flex justify-between items-center text-xs">
                     <span className="text-slate-400 font-bold">Order ID</span>
-                    <span className="font-mono font-bold text-slate-700">{statusModal.orderId}</span>
+                    <span className="font-mono font-bold text-slate-700 uppercase">{String(statusModal.orderId || "").toUpperCase()}</span>
                   </div>
                   <div className="flex justify-between items-center text-xs">
                     <span className="text-slate-400 font-bold">Fee Head</span>
@@ -2189,8 +2373,8 @@ export default function Fees() {
 
               {/* Glowing progress line */}
               <div className="w-full bg-slate-900/60 rounded-full h-1.5 overflow-hidden">
-                <div 
-                  className="bg-gradient-to-r from-[#120c7a] via-violet-500 to-indigo-400 h-1.5 rounded-full transition-all duration-500 shadow-[0_0_8px_rgba(139,92,246,0.5)]" 
+                <div
+                  className="bg-gradient-to-r from-[#120c7a] via-violet-500 to-indigo-400 h-1.5 rounded-full transition-all duration-500 shadow-[0_0_8px_rgba(139,92,246,0.5)]"
                   style={{ width: `${(processingStep + 1) * 20}%` }}
                 />
               </div>
@@ -2206,6 +2390,51 @@ export default function Fees() {
               <span className="text-[10px] text-yellow-400 font-bold uppercase tracking-wider animate-pulse">
                 Do not refresh, go back, or close this window
               </span>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* View Sanction Proof Document Modal */}
+      {viewProofDocModal.open && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[110] flex items-center justify-center p-4" onClick={() => setViewProofDocModal({ open: false, url: "", name: "", type: "" })}>
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <FileText size={18} className="text-[#120c7a]" />
+                <h3 className="font-bold text-slate-800 text-sm truncate max-w-md">{viewProofDocModal.name || "Scholarship Sanction Order"}</h3>
+              </div>
+              <div className="flex items-center gap-2">
+                {viewProofDocModal.url && (
+                  <a
+                    href={viewProofDocModal.url}
+                    download={viewProofDocModal.name || "Sanction_Order"}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-xl text-xs font-bold flex items-center gap-1 transition-all"
+                  >
+                    <Download size={13} /> Download
+                  </a>
+                )}
+                <button onClick={() => setViewProofDocModal({ open: false, url: "", name: "", type: "" })} className="p-2 hover:bg-slate-100 rounded-xl text-slate-400 hover:text-slate-600">
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+            <div className="p-4 flex-1 overflow-auto bg-slate-100/50 flex items-center justify-center min-h-[300px]">
+              {viewProofDocModal.url?.startsWith("data:application/pdf") || viewProofDocModal.type?.includes("pdf") ? (
+                <iframe src={viewProofDocModal.url} title="Document Preview" className="w-full h-[65vh] rounded-xl border border-slate-200 bg-white" />
+              ) : (
+                <img src={viewProofDocModal.url} alt="Proof Document" className="max-h-[65vh] max-w-full object-contain rounded-xl shadow-sm border border-slate-200 bg-white" />
+              )}
+            </div>
+            <div className="px-6 py-3 border-t border-slate-100 bg-slate-50 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setViewProofDocModal({ open: false, url: "", name: "", type: "" })}
+                className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer"
+              >
+                Close
+              </button>
             </div>
           </div>
         </div>

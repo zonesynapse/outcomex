@@ -6,7 +6,7 @@ import { Trash2, Save, Plus, ChevronDown, CheckCircle2, Download } from "lucide-
 import { useDepartments } from "../hooks/useDepartments";
 import { useRegulations } from "../hooks/useRegulations";
 import { useBatches } from "../hooks/useBatches";
-import { formatBatchDisplay, getAcademicYears, formatProgrammeKey, formatProgDisplay, sanitizeKey as sharedSanitizeKey } from "../lib/utils";
+import { formatBatchDisplay, getAcademicYears, formatProgrammeKey, formatProgDisplay, sanitizeKey as sharedSanitizeKey, matchRegulation } from "../lib/utils";
 
 const COConfiguration = () => {
   const { departments: deptMap, durations } = useDepartments();
@@ -507,6 +507,7 @@ Return an exhaustive list of all plausible mappings.`;
             `${normProg}_${department}_${normSub}`
           ];
 
+          let fallbackMetaDoc = null;
           for (const key of candidateKeys) {
             const snap = await getDoc(doc(db, 'courses', key));
             if (snap.exists()) {
@@ -514,8 +515,8 @@ Return an exhaustive list of all plausible mappings.`;
               if (data?.co && Array.isArray(data.co) && data.co.length > 0) {
                 return data;
               }
-              if (data?.code || data?.programme) {
-                return data;
+              if (!fallbackMetaDoc && (data?.code || data?.programme)) {
+                fallbackMetaDoc = data;
               }
             }
           }
@@ -541,7 +542,8 @@ Return an exhaustive list of all plausible mappings.`;
               const docSub = sharedSanitizeKey(docData.code);
               const docSubCode = extractSubCode(docData.code);
               const matchesSub = docSub === normSub || docSubCode === targetCode || docData.code === subject;
-              if (matchesSub) {
+              const matchesReg = !regulation || !docData.regulation || matchRegulation(docData.regulation, regulation);
+              if (matchesSub && matchesReg) {
                 // Prefer document that actually has CO array entries
                 if (docData.co && Array.isArray(docData.co) && docData.co.length > 0) {
                   matchedCourse = docData;
@@ -572,7 +574,10 @@ Return an exhaustive list of all plausible mappings.`;
             }
           });
 
-          return matchedCourse;
+          if (matchedCourse?.co && Array.isArray(matchedCourse.co) && matchedCourse.co.length > 0) {
+            return fallbackMetaDoc ? { ...fallbackMetaDoc, co: matchedCourse.co } : matchedCourse;
+          }
+          return fallbackMetaDoc || matchedCourse;
         } catch (e) {
           console.error("fetchFromCourseBank error:", e);
           return null;

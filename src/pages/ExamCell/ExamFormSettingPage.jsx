@@ -284,10 +284,12 @@ async function fetchStudentsForClass({ programme, department, batch, section }) 
     return [];
   }
 
+  const regNosMap = studentData._regNos || {};
   const studentList = Object.entries(studentData)
     .filter(([key]) => !key.startsWith("_"))
-    .map(([reg, value]) => ({
-      reg,
+    .map(([admKey, value]) => ({
+      reg: (regNosMap[admKey] ? String(regNosMap[admKey]).trim() : "") || admKey,
+      admNo: admKey,
       name: value !== null && typeof value === "object" ? value.name || "" : String(value || ""),
     }));
 

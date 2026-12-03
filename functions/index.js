@@ -43,28 +43,28 @@ function getConfig() {
       const val = HDFC_API_KEY.value();
       if (val) apiKey = val;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     if (typeof HDFC_MERCHANT_ID !== "undefined" && HDFC_MERCHANT_ID.value) {
       const val = HDFC_MERCHANT_ID.value();
       if (val) merchantId = val;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     if (typeof HDFC_RESPONSE_KEY !== "undefined" && HDFC_RESPONSE_KEY.value) {
       const val = HDFC_RESPONSE_KEY.value();
       if (val) responseKey = val;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     if (typeof HDFC_MODE !== "undefined" && HDFC_MODE.value) {
       const val = HDFC_MODE.value();
       if (val) mode = val;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   const isSandbox = mode === "sandbox";
   const baseUrl = isSandbox ? SANDBOX_BASE : PRODUCTION_BASE;
@@ -85,28 +85,28 @@ async function getExamCellConfig() {
       const val = EXAM_CELL_HDFC_API_KEY.value();
       if (val) apiKey = val;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     if (typeof EXAM_CELL_HDFC_MERCHANT_ID !== "undefined" && EXAM_CELL_HDFC_MERCHANT_ID.value) {
       const val = EXAM_CELL_HDFC_MERCHANT_ID.value();
       if (val) merchantId = val;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     if (typeof EXAM_CELL_HDFC_RESPONSE_KEY !== "undefined" && EXAM_CELL_HDFC_RESPONSE_KEY.value) {
       const val = EXAM_CELL_HDFC_RESPONSE_KEY.value();
       if (val) responseKey = val;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     if (typeof EXAM_CELL_HDFC_MODE !== "undefined" && EXAM_CELL_HDFC_MODE.value) {
       const val = EXAM_CELL_HDFC_MODE.value();
       if (val) mode = val;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   if (!merchantId) {
     try {
@@ -188,7 +188,8 @@ async function generateUniqueFeeReceiptNo(academicYear, paymentDate = new Date()
 
   let candidateNo = `FEE${cleanAy}-${mmdd}-${String(seq).padStart(4, "0")}`;
   let attempts = 0;
-  while (attempts < 50) {
+  let bumped = false;
+  while (attempts < 100) {
     const [recSnap, paySnap] = await Promise.all([
       db.collection("fee_receipts").where("receiptNo", "==", candidateNo).limit(1).get().catch(() => ({ empty: true })),
       db.collection("fee_payments").where("receiptNo", "==", candidateNo).limit(1).get().catch(() => ({ empty: true })),
@@ -197,8 +198,13 @@ async function generateUniqueFeeReceiptNo(academicYear, paymentDate = new Date()
       break;
     }
     seq++;
+    bumped = true;
     candidateNo = `FEE${cleanAy}-${mmdd}-${String(seq).padStart(4, "0")}`;
     attempts++;
+  }
+
+  if (bumped) {
+    await counterRef.set({ lastSeq: seq, ay: cleanAy, date: mmdd, updatedAt: Timestamp.now() }, { merge: true }).catch(() => { });
   }
 
   return candidateNo;
@@ -534,6 +540,7 @@ exports.createPaymentSession = onCall(
       amount,
       currency: "INR",
       status: "PENDING",
+      hdfcStatus: "NEW",
       hdfcOrderId: responseData.id,
       paymentUrl: responseData.payment_links.web,
       paymentPageExpiry: responseData.order_expiry || null,
@@ -642,7 +649,7 @@ async function fulfillFeePaymentSuccess(orderId, gatewayData, options = {}) {
             }
           }
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     if (isStaffName(studentName) && paymentRecord.uid) {
       try {
@@ -652,14 +659,15 @@ async function fulfillFeePaymentSuccess(orderId, gatewayData, options = {}) {
           const cleanUName = uData.displayName || uData.studentName || uData.name;
           if (!isStaffName(cleanUName)) studentName = cleanUName;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
   }
   if (isStaffName(studentName)) studentName = "Student";
 
+  const effectivePayDate = paymentRecord.createdAt || paymentRecord.paymentDate || Timestamp.now();
   let receiptNo = existingReceiptNo;
   if (!receiptNo) {
-    receiptNo = await generateUniqueFeeReceiptNo(paymentRecord.academicYear, paymentRecord.paymentDate);
+    receiptNo = await generateUniqueFeeReceiptNo(paymentRecord.academicYear, effectivePayDate);
   }
 
   const updateData = {
@@ -752,8 +760,8 @@ async function fulfillFeePaymentSuccess(orderId, gatewayData, options = {}) {
       remarks: paymentRecord.remarks || `HDFC SmartGateway Payment ${orderId}`,
       refNo: orderId,
       receiptNo,
-      paymentDate: paymentRecord.paymentDate || Timestamp.now(),
-      createdAt: Timestamp.now(),
+      paymentDate: effectivePayDate,
+      createdAt: paymentRecord.createdAt || Timestamp.now(),
       cancelledAt: null,
       reason: null,
       reprintCount: 0,
@@ -761,15 +769,15 @@ async function fulfillFeePaymentSuccess(orderId, gatewayData, options = {}) {
       txnId,
       items: (paymentRecord.allocations && Array.isArray(paymentRecord.allocations) && paymentRecord.allocations.length > 0)
         ? paymentRecord.allocations.map(a => ({
-            head: a.feeHead || a.head,
-            amount: a.allocatedAmount || a.amount
-          }))
+          head: a.feeHead || a.head,
+          amount: a.allocatedAmount || a.amount
+        }))
         : [{ head: paymentRecord.feeHead || "No Due Fee", amount: responseAmount }]
     };
     const recDocRef = db.collection("fee_receipts").doc(`REC_${orderId}`);
     await recDocRef.set({ ...receiptRecord, id: `REC_${orderId}` }, { merge: true });
     receiptDocId = `REC_${orderId}`;
-    await paymentRef.update({ receiptDocId }).catch(() => {});
+    await paymentRef.update({ receiptDocId }).catch(() => { });
   } else {
     receiptDocId = existingReceiptSnap.docs[0].id;
   }
@@ -788,7 +796,7 @@ async function fulfillFeePaymentSuccess(orderId, gatewayData, options = {}) {
         receiptNo,
         timestamp: Timestamp.now(),
       });
-    } catch (_) {}
+    } catch (_) { }
   }
 
   return { success: true, orderId, receiptNo, receiptDocId, amount: responseAmount };
@@ -861,7 +869,7 @@ async function fulfillExamCellPaymentSuccess(orderId, gatewayData, options = {})
             }
           }
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     if (isStaffName(studentName) && paymentRecord.uid) {
       try {
@@ -871,7 +879,7 @@ async function fulfillExamCellPaymentSuccess(orderId, gatewayData, options = {})
           const cleanUName = uData.displayName || uData.studentName || uData.name;
           if (!isStaffName(cleanUName)) studentName = cleanUName;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
   }
   if (isStaffName(studentName)) studentName = "Student";
@@ -997,7 +1005,7 @@ async function fulfillExamCellPaymentSuccess(orderId, gatewayData, options = {})
         receiptNo,
         timestamp: Timestamp.now(),
       });
-    } catch (_) {}
+    } catch (_) { }
   }
 
   return { success: true, orderId, receiptNo, amount: responseAmount };
@@ -1100,8 +1108,9 @@ exports.verifyPayment = onCall(
       }
     } else if (["FAILED", "EXPIRED", "VOID", "JUSPAY_DECLINED", "AUTHENTICATION_FAILED", "AUTHORIZATION_FAILED", "CANCELLED", "DECLINED"].includes(hdfcStatus)) {
       localStatus = "FAILED";
-    } else if (["PENDING", "STARTED", "NEW", "AUTHORIZING"].includes(hdfcStatus)) {
-      // Never mark FAILED prematurely simply because time has elapsed without a redirect
+    } else if (hdfcStatus === "NEW") {
+      localStatus = "NEW";
+    } else if (["PENDING", "STARTED", "AUTHORIZING"].includes(hdfcStatus)) {
       localStatus = "PENDING";
     }
 
@@ -1348,7 +1357,7 @@ exports.createExamCellPaymentSession = onCall(
           const cleanUName = uData.displayName || uData.studentName || uData.name;
           if (!isStaffName(cleanUName)) userDisplayName = cleanUName;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     const studentReg = data.regNo || data.studentRegNo || data.examNumber || "";
     if ((!userDisplayName || isStaffName(userDisplayName)) && studentReg) {
@@ -1365,7 +1374,7 @@ exports.createExamCellPaymentSession = onCall(
             }
           }
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     if (!userDisplayName || isStaffName(userDisplayName)) {
       userDisplayName = "Student";
@@ -1462,6 +1471,7 @@ exports.createExamCellPaymentSession = onCall(
       amount,
       currency: "INR",
       status: "PENDING",
+      hdfcStatus: "NEW",
       hdfcOrderId: responseData.id,
       paymentUrl: responseData.payment_links.web,
       createdAt: Timestamp.now(),
@@ -1572,7 +1582,7 @@ exports.verifyExamCellPayment = onCall(
             responseData.payment_links?.status ||
             ""
           ).toUpperCase();
-        } catch (_) {}
+        } catch (_) { }
       }
     } catch (networkError) {
       console.error("Exam Cell Payment status check network error:", networkError);
@@ -1761,7 +1771,7 @@ exports.reconcilePendingPayments = onSchedule(
   async (event) => {
     console.log("Starting reconcilePendingPayments sweep...");
     const cutoffTime = Timestamp.fromDate(new Date(Date.now() - 10 * 60 * 1000)); // older than 10 mins
-    const maxLookback = Timestamp.fromDate(new Date(Date.now() - 72 * 60 * 60 * 1000)); // within 72 hours (sweeps dropped/abandoned UPI attempts)
+    const maxLookback = Timestamp.fromDate(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)); // within 30 days (covers older PENDING orders missed by webhook)
 
     let reconciledCount = 0;
 
@@ -1798,6 +1808,12 @@ exports.reconcilePendingPayments = onSchedule(
                 await doc.ref.update({
                   status: "FAILED",
                   hdfcStatus: gwData.status,
+                  updatedAt: Timestamp.now(),
+                });
+              } else if ((gwData.status || "").toUpperCase() === "NEW") {
+                await doc.ref.update({
+                  status: "NEW",
+                  hdfcStatus: "NEW",
                   updatedAt: Timestamp.now(),
                 });
               }

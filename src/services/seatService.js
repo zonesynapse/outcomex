@@ -1,5 +1,6 @@
 import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc } from "firebase/firestore";
 import { db } from "../firebase";
+import { DEFAULT_ADMISSION_ACADEMIC_YEAR } from "./admissionYearService";
 
 const SEAT_CONFIG_ROOT = "seatConfigurations";
 const STUDENTS_ROOT = "students"; // For calculating filled seats
@@ -14,15 +15,36 @@ export const desanitizeKey = (key) => {
   return String(key).replace(/%2E/g, '.').replace(/%23/g, '#').replace(/%24/g, '$').replace(/%5B/g, '[').replace(/%5D/g, ']');
 };
 
-export function getSeatConfigurationsRealtime(onData, onError) {
+function getSeatDocId(department, academicYear = DEFAULT_ADMISSION_ACADEMIC_YEAR) {
+  const ay = String(academicYear || "").trim() || DEFAULT_ADMISSION_ACADEMIC_YEAR;
+  if (ay === DEFAULT_ADMISSION_ACADEMIC_YEAR) {
+    return sanitizeKey(department);
+  }
+  return `${sanitizeKey(ay)}__${sanitizeKey(department)}`;
+}
+
+export function getSeatConfigurationsRealtime(onData, onError, academicYear = DEFAULT_ADMISSION_ACADEMIC_YEAR) {
   const seatConfigRef = collection(db, SEAT_CONFIG_ROOT);
+  const targetAy = String(academicYear || "").trim() || DEFAULT_ADMISSION_ACADEMIC_YEAR;
 
   return onSnapshot(
     seatConfigRef,
     (snapshot) => {
       const desanitizedData = {};
       snapshot.forEach(docSnap => {
-        desanitizedData[desanitizeKey(docSnap.id)] = docSnap.data();
+        const raw = docSnap.data() || {};
+        const id = docSnap.id;
+        const hasAyPrefix = /^\d{4}-\d{4}__/.test(id);
+        const docAy = String(raw.academicYear || "").trim() || (hasAyPrefix ? id.split("__")[0] : DEFAULT_ADMISSION_ACADEMIC_YEAR);
+        if (docAy !== targetAy) return;
+
+        const deptName = raw.department
+          ? raw.department
+          : hasAyPrefix
+          ? desanitizeKey(id.split("__").slice(1).join("__"))
+          : desanitizeKey(id);
+
+        desanitizedData[deptName] = raw;
       });
       onData(desanitizedData);
     },
@@ -52,10 +74,13 @@ export function getStudentsRealtime(onData, onError) {
   );
 }
 
-export async function saveSeatConfiguration(department, config) {
+export async function saveSeatConfiguration(department, config, academicYear = DEFAULT_ADMISSION_ACADEMIC_YEAR) {
+  const targetAy = String(academicYear || "").trim() || DEFAULT_ADMISSION_ACADEMIC_YEAR;
   const dataToSave = {
     totalIntake: Number(config.totalIntake) || 0,
-    quotas: config.quotas || {}
+    quotas: config.quotas || {},
+    academicYear: targetAy,
+    department
   };
   
   // Clean up any empty quotas or convert to number
@@ -69,13 +94,13 @@ export async function saveSeatConfiguration(department, config) {
     }
   });
 
-  await setDoc(doc(db, SEAT_CONFIG_ROOT, sanitizeKey(department)), dataToSave);
+  await setDoc(doc(db, SEAT_CONFIG_ROOT, getSeatDocId(department, targetAy)), dataToSave);
 }
 
-export async function updateSeatConfiguration(department, updates) {
-  await updateDoc(doc(db, SEAT_CONFIG_ROOT, sanitizeKey(department)), updates);
+export async function updateSeatConfiguration(department, updates, academicYear = DEFAULT_ADMISSION_ACADEMIC_YEAR) {
+  await updateDoc(doc(db, SEAT_CONFIG_ROOT, getSeatDocId(department, academicYear)), updates);
 }
 
-export async function deleteSeatConfiguration(department) {
-  await deleteDoc(doc(db, SEAT_CONFIG_ROOT, sanitizeKey(department)));
+export async function deleteSeatConfiguration(department, academicYear = DEFAULT_ADMISSION_ACADEMIC_YEAR) {
+  await deleteDoc(doc(db, SEAT_CONFIG_ROOT, getSeatDocId(department, academicYear)));
 }

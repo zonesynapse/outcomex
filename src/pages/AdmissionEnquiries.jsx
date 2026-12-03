@@ -6,8 +6,11 @@ import { useDepartments } from "../hooks/useDepartments";
 import DashboardCards from "../components/DashboardCards";
 import EnquiryTable from "../components/EnquiryTable";
 import AddEnquiryModal from "../components/AddEnquiryModal";
-import { addEnquiry, createEmptyEnquiryForm, deleteEnquiry, getEnquiriesPaginated, getEnquiriesCount as getEnquiriesCountService, getEnquiriesStats, updateEnquiry, getEnquiryById, getAllEnquiries, syncEnquiryToApprovedAdmissions, syncEnquiryPaymentsToFeeSystem } from "../services/enquiryService";
+import { addEnquiry, createEmptyEnquiryForm, deleteEnquiry, updateEnquiry, getEnquiryById, getAllEnquiries, syncEnquiryToApprovedAdmissions, syncEnquiryPaymentsToFeeSystem } from "../services/enquiryService";
 import { getSeatConfigurationsRealtime } from "../services/seatService";
+import { useAdmissionAcademicYear } from "../hooks/useAdmissionAcademicYear";
+import AdmissionAcademicYearBar from "../components/AdmissionAcademicYearBar";
+import { resolveRecordAcademicYear } from "../services/admissionYearService";
 
 const STATUS_FILTERS = ["All", "Enquiry", "Application", "Admission", "Approved"];
 const STATUS_FILTER_LABELS = { "Approved": "Admitted" };
@@ -26,8 +29,9 @@ const hasQuotaSeats = (config) => {
 };
 
 export default function AdmissionEnquiries() {
+  const { academicYears, yearRanges, selectedAcademicYear, setSelectedAcademicYear } = useAdmissionAcademicYear();
   const { departments: deptMap } = useDepartments();
-  const [enquiries, setEnquiries] = useState([]);
+  const [allEnquiries, setAllEnquiries] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState("");
   const [programmeFilter, setProgrammeFilter] = useState("");
@@ -38,47 +42,66 @@ export default function AdmissionEnquiries() {
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [toast, setToast] = useState({ show: false, message: "", type: "success" });
   const [seatConfigs, setSeatConfigs] = useState({});
-  const [pageCursors, setPageCursors] = useState([]);
   const [currentPage, setCurrentPage] = useState(1);
-  const [hasMore, setHasMore] = useState(false);
-  const [totalCount, setTotalCount] = useState(0);
-  const [stats, setStats] = useState({ total: 0, today: 0, new: 0, application: 0, admission: 0, approved: 0 });
-  const [searchResults, setSearchResults] = useState(null);
-  const [filterResults, setFilterResults] = useState(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [exporting, setExporting] = useState(false);
   const PAGE_SIZE = 20;
 
-  const loadPage = async (page, cursor) => {
+  useEffect(() => {
+    let active = true;
     setLoading(true);
-    try {
-      const result = await getEnquiriesPaginated({ pageSize: PAGE_SIZE, startAfterDoc: cursor });
-      setEnquiries(result.items);
-      setHasMore(result.hasMore);
-      setPageCursors((prev) => {
-        const next = [...prev];
-        next[page - 1] = result.lastDoc;
-        return next;
+    getAllEnquiries()
+      .then((all) => {
+        if (active) setAllEnquiries(all || []);
+      })
+      .catch((err) => {
+        console.error("Failed to load enquiries:", err);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
-    } catch (err) {
-      console.error("Failed to load enquiries:", err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const goToPage = (page) => {
-    if (page < 1) return;
-    const cursor = page > 1 ? pageCursors[page - 2] : null;
-    setCurrentPage(page);
-    loadPage(page, cursor);
-  };
+    return () => {
+      active = false;
+    };
+  }, [refreshTrigger]);
 
   useEffect(() => {
-    goToPage(1);
-    getEnquiriesCountService().then((count) => setTotalCount(count)).catch(() => {});
-    getEnquiriesStats().then(setStats).catch(() => {});
-  }, [refreshTrigger]);
+    setCurrentPage(1);
+  }, [selectedAcademicYear, searchTerm, programmeFilter, departmentFilter, statusFilter]);
+
+  const yearScopedEnquiries = useMemo(() => {
+    return allEnquiries.filter(
+      (enq) => resolveRecordAcademicYear(enq, yearRanges) === selectedAcademicYear
+    );
+  }, [allEnquiries, yearRanges, selectedAcademicYear]);
+
+  const totalCount = yearScopedEnquiries.length;
+
+  const stats = useMemo(() => {
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayMs = todayStart.getTime();
+    let today = 0;
+    let newCount = 0;
+    let application = 0;
+    let admission = 0;
+    let approved = 0;
+    yearScopedEnquiries.forEach((e) => {
+      if (Number(e.createdAt || 0) >= todayMs) today += 1;
+      if (e.status === "Enquiry") newCount += 1;
+      else if (e.status === "Application") application += 1;
+      else if (e.status === "Admission") admission += 1;
+      else if (e.status === "Approved") approved += 1;
+    });
+    return {
+      total: yearScopedEnquiries.length,
+      today,
+      new: newCount,
+      application,
+      admission,
+      approved,
+    };
+  }, [yearScopedEnquiries]);
 
   // Resilient background sync: ensure all admitted students are in approved_admissions and enquiry payments are synced to fee system
   useEffect(() => {
@@ -102,54 +125,14 @@ export default function AdmissionEnquiries() {
       (data) => {
         setSeatConfigs(data || {});
       },
-      (err) => console.error("Error fetching seat configurations:", err)
+      (err) => console.error("Error fetching seat configurations:", err),
+      selectedAcademicYear
     );
 
     return () => {
       if (typeof unsubscribe === "function") unsubscribe();
     };
-  }, []);
-
-  useEffect(() => {
-    if (!searchTerm.trim()) {
-      setSearchResults(null);
-      return;
-    }
-    const timer = setTimeout(async () => {
-      try {
-        const all = await getAllEnquiries();
-        const q = searchTerm.trim().toLowerCase();
-        const filtered = all.filter((enquiry) =>
-          [enquiry.enquiryId, enquiry.applicationNo, enquiry.studentName, enquiry.firstName, enquiry.lastName, enquiry.mobile]
-            .filter(Boolean)
-            .some((field) => String(field).toLowerCase().includes(q))
-        );
-        setSearchResults(filtered);
-      } catch (err) {
-        console.error("Search failed:", err);
-      }
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [searchTerm, refreshTrigger]);
-
-  const hasDropdownFilter = programmeFilter || departmentFilter || statusFilter !== "All";
-
-  useEffect(() => {
-    if (searchTerm.trim()) return;
-    if (!hasDropdownFilter) {
-      setFilterResults(null);
-      return;
-    }
-    const timer = setTimeout(async () => {
-      try {
-        const all = await getAllEnquiries();
-        setFilterResults(all);
-      } catch (err) {
-        console.error("Filter fetch failed:", err);
-      }
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [programmeFilter, departmentFilter, statusFilter, searchTerm, refreshTrigger]);
+  }, [selectedAcademicYear]);
 
   const programmeOptions = useMemo(() => {
     return Object.keys(deptMap || {}).sort();
@@ -170,20 +153,38 @@ export default function AdmissionEnquiries() {
       .sort((left, right) => left.localeCompare(right));
   }, [deptMap, seatConfigs, programmeFilter]);
 
-  const filteredEnquiries = useMemo(() => {
-    const source = searchResults !== null ? searchResults : (filterResults !== null ? filterResults : enquiries);
-    const progDeptList = programmeFilter ? (deptMap?.[programmeFilter] || []) : [];
+  const hasActiveFilter = Boolean(searchTerm.trim() || programmeFilter || departmentFilter || statusFilter !== "All");
 
-    return source.filter((enquiry) => {
+  const filteredEnquiries = useMemo(() => {
+    const progDeptList = programmeFilter ? (deptMap?.[programmeFilter] || []) : [];
+    const q = searchTerm.trim().toLowerCase();
+
+    return yearScopedEnquiries.filter((enquiry) => {
+      const matchesSearch =
+        !q ||
+        [enquiry.enquiryId, enquiry.applicationNo, enquiry.studentName, enquiry.firstName, enquiry.lastName, enquiry.mobile]
+          .filter(Boolean)
+          .some((field) => String(field).toLowerCase().includes(q));
       const matchesProgramme = !programmeFilter ||
         progDeptList.includes(enquiry.department) ||
         progDeptList.includes(enquiry.department2) ||
         progDeptList.includes(enquiry.department3);
       const matchesDepartment = !departmentFilter || [enquiry.department, enquiry.department2, enquiry.department3].includes(departmentFilter);
       const matchesStatus = statusFilter === "All" || enquiry.status === statusFilter;
-      return matchesProgramme && matchesDepartment && matchesStatus;
+      return matchesSearch && matchesProgramme && matchesDepartment && matchesStatus;
     });
-  }, [enquiries, searchResults, filterResults, programmeFilter, departmentFilter, statusFilter, deptMap]);
+  }, [yearScopedEnquiries, searchTerm, programmeFilter, departmentFilter, statusFilter, deptMap]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredEnquiries.length / PAGE_SIZE));
+  const paginatedEnquiries = useMemo(() => {
+    const start = (currentPage - 1) * PAGE_SIZE;
+    return filteredEnquiries.slice(start, start + PAGE_SIZE);
+  }, [filteredEnquiries, currentPage]);
+  const hasMore = currentPage < totalPages;
+  const goToPage = (page) => {
+    if (page < 1 || page > totalPages) return;
+    setCurrentPage(page);
+  };
 
   // stats now come from getEnquiriesStats (aggregation queries on the entire dataset)
 
@@ -196,7 +197,11 @@ export default function AdmissionEnquiries() {
   };
 
   const openAddModal = () => {
-    setFormModal({ open: true, mode: "add", enquiry: createEmptyEnquiryForm() });
+    setFormModal({
+      open: true,
+      mode: "add",
+      enquiry: { ...createEmptyEnquiryForm(), academicYear: selectedAcademicYear },
+    });
   };
 
   const openEditModal = (enquiry) => {
@@ -231,10 +236,15 @@ export default function AdmissionEnquiries() {
   const handleSave = async (values) => {
     setSaving(true);
     try {
+      const resolvedValues = {
+        ...values,
+        academicYear: values.academicYear || selectedAcademicYear,
+        admissionAcademicYear: selectedAcademicYear,
+      };
       if (formModal.mode === "edit" && formModal.enquiry?.enquiryId) {
         const merged = {
           ...formModal.enquiry,
-          ...values
+          ...resolvedValues
         };
         await updateEnquiry(formModal.enquiry.enquiryId, merged);
         if (merged.status === "Approved" || merged.status === "Admitted") {
@@ -243,14 +253,14 @@ export default function AdmissionEnquiries() {
         await syncEnquiryPaymentsToFeeSystem(merged).catch(() => {});
         showToast("Enquiry updated successfully");
       } else {
-        const newId = await addEnquiry(values);
-        if (values.status === "Approved" || values.status === "Admitted") {
-          await syncEnquiryToApprovedAdmissions({ ...values, enquiryId: newId }).catch(() => {});
+        const newId = await addEnquiry(resolvedValues);
+        if (resolvedValues.status === "Approved" || resolvedValues.status === "Admitted") {
+          await syncEnquiryToApprovedAdmissions({ ...resolvedValues, enquiryId: newId }).catch(() => {});
         }
-        await syncEnquiryPaymentsToFeeSystem({ ...values, enquiryId: newId }).catch(() => {});
+        await syncEnquiryPaymentsToFeeSystem({ ...resolvedValues, enquiryId: newId }).catch(() => {});
+        showToast("Enquiry created successfully");
       }
       closeModal();
-      refreshPage();
       setRefreshTrigger(prev => prev + 1);
     } catch (error) {
       console.error("Enquiry save error:", error);
@@ -266,7 +276,6 @@ export default function AdmissionEnquiries() {
     try {
       await deleteEnquiry(deleteTarget.enquiryId);
       showToast("Enquiry deleted successfully");
-      refreshPage();
       setRefreshTrigger(prev => prev + 1);
     } catch (error) {
       console.error("Delete enquiry error:", error);
@@ -279,8 +288,7 @@ export default function AdmissionEnquiries() {
   const handleExportAdmittedExcel = async () => {
     setExporting(true);
     try {
-      const all = await getAllEnquiries();
-      const admitted = all.filter((enquiry) => enquiry.status === "Approved");
+      const admitted = yearScopedEnquiries.filter((enquiry) => enquiry.status === "Approved");
       if (admitted.length === 0) {
         showToast("No Admitted students found to export", "error");
         return;
@@ -337,13 +345,19 @@ export default function AdmissionEnquiries() {
   };
 
   const isEmpty = !loading && totalCount === 0;
-  const noFilteredResults = !loading && (searchResults !== null || filterResults !== null) && filteredEnquiries.length === 0;
-
-  const refreshPage = () => goToPage(currentPage);
+  const noFilteredResults = !loading && hasActiveFilter && filteredEnquiries.length === 0;
 
   return (
     <Layout title="Admission Enquiries">
       <div className="mx-auto max-w-[1600px] px-4 pb-10 pt-6 md:px-6">
+
+        <AdmissionAcademicYearBar
+          academicYears={academicYears}
+          yearRanges={yearRanges}
+          selectedYear={selectedAcademicYear}
+          onSelectYear={setSelectedAcademicYear}
+          className="mb-6"
+        />
 
         <DashboardCards loading={loading} stats={stats} cards={[
           { key: "total", label: "Total Enquiries", icon: Users, accent: "#120c7a" },
@@ -479,7 +493,7 @@ export default function AdmissionEnquiries() {
             </div>
           ) : (
             <EnquiryTable
-              enquiries={filteredEnquiries}
+              enquiries={paginatedEnquiries}
               loading={loading}
               onView={openViewModal}
               onEdit={openEditModal}
@@ -488,10 +502,10 @@ export default function AdmissionEnquiries() {
             />
           )}
 
-          {!isEmpty && !noFilteredResults && searchResults === null && filterResults === null && (
+          {!isEmpty && !noFilteredResults && (
             <div className="mt-4 flex items-center justify-between">
               <span className="text-sm text-zinc-500">
-                Page {currentPage} of {Math.max(1, Math.ceil(totalCount / PAGE_SIZE))} ({totalCount} total)
+                Page {currentPage} of {totalPages} ({filteredEnquiries.length} total)
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -525,6 +539,7 @@ export default function AdmissionEnquiries() {
         onClose={closeModal}
         onSubmit={handleSave}
         showReceipt={false}
+        defaultAcademicYear={selectedAcademicYear}
       />
 
       {deleteTarget && (

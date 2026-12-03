@@ -824,32 +824,123 @@ export default function Attendance() {
     return () => unsub();
   }, []);
 
+  const getLocalTodayStr = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+
   const dateRangeInfo = useMemo(() => {
-    if (!semesterConfigs.length) return { blocked: false, msg: '' };
-    const selected = new Date(attendanceDate + 'T00:00:00');
-    let minDate = null;
-    let maxDate = null;
-    let inRange = false;
-    semesterConfigs.forEach(cfg => {
-      if (!cfg.startDate || !cfg.endDate) return;
-      const s = new Date(cfg.startDate + 'T00:00:00');
-      const e = new Date(cfg.endDate + 'T00:00:00');
-      if (!minDate || s < minDate) minDate = s;
-      if (!maxDate || e > maxDate) maxDate = e;
-      if (selected >= s && selected <= e) inRange = true;
+    const todayStr = getLocalTodayStr();
+    if (!semesterConfigs.length) {
+      return { blocked: false, msg: '', minDateStr: '', maxDateStr: '', effectiveMaxStr: todayStr, minDate: null, maxDate: null };
+    }
+
+    const normAy = (v) => String(v || '').replace(/_/g, '-').trim();
+    const selProgKey = programme ? formatProgrammeKey(programme) : '';
+    const selBatchNorm = batch ? (batch.match(/\d{4}\s*[-_]\s*\d{2,4}/)?.[0]?.replace(/\s+/g, '') || batch) : '';
+    const selBatchStart = batch ? (batch.match(/\d{4}/)?.[0] || '') : '';
+    const selAy = normAy(academicYear);
+    const selSemNum = semester ? (parseInt(String(semester).replace(/\D/g, ''), 10) || null) : null;
+    const selSemType = selSemNum ? (selSemNum % 2 === 1 ? 'Odd' : 'Even') : '';
+
+    const matchesConfig = (cfg, { requireBatch = true, requireSem = true, requireProg = true } = {}) => {
+      const attStart = cfg.attendanceStartDate || cfg.startDate;
+      const attEnd = cfg.attendanceEndDate || cfg.endDate;
+      if (!attStart || !attEnd) return false;
+      if (requireProg && selProgKey && cfg.programme) {
+        if (formatProgrammeKey(cfg.programme) !== selProgKey && formatProgrammeKey(cfg.programmeDisplay || '') !== selProgKey) return false;
+      }
+      if (selAy && cfg.academicYear && normAy(cfg.academicYear) !== selAy) return false;
+      if (requireBatch && selBatchNorm) {
+        const cfgBatches = Array.isArray(cfg.batch) ? cfg.batch : (cfg.batch ? [cfg.batch] : []);
+        const batchOk = cfgBatches.some(b => {
+          const bStr = String(b || '');
+          const bStart = bStr.match(/\d{4}/)?.[0] || '';
+          return bStr.replace(/\s+/g, '') === selBatchNorm || (selBatchStart && bStart === selBatchStart);
+        });
+        if (!batchOk) return false;
+      }
+      if (requireSem && selSemNum != null) {
+        if (cfg.batchSemesters && batch && cfg.batchSemesters[batch] != null) {
+          if (Number(cfg.batchSemesters[batch]) !== selSemNum) return false;
+        } else if (cfg.semesterType && selSemType) {
+          if (String(cfg.semesterType).toLowerCase() !== selSemType.toLowerCase()) return false;
+        } else if (cfg.semesterNumber != null) {
+          if (Number(cfg.semesterNumber) !== selSemNum) return false;
+        }
+      }
+      return true;
+    };
+
+    // Priority 1: Exact match (Programme + Batch + Academic Year + Semester)
+    let matched = semesterConfigs.filter(cfg => matchesConfig(cfg, { requireBatch: true, requireSem: true, requireProg: true }));
+    // Priority 2: Programme + Academic Year + SemesterType
+    if (matched.length === 0 && (selAy || selSemType)) {
+      matched = semesterConfigs.filter(cfg => matchesConfig(cfg, { requireBatch: false, requireSem: true, requireProg: true }));
+    }
+    // Priority 3: Academic Year only
+    if (matched.length === 0 && selAy) {
+      matched = semesterConfigs.filter(cfg => matchesConfig(cfg, { requireBatch: false, requireSem: false, requireProg: false }));
+    }
+
+    if (matched.length === 0) {
+      return { blocked: false, msg: '', minDateStr: '', maxDateStr: '', effectiveMaxStr: todayStr, minDate: null, maxDate: null };
+    }
+
+    let minDateStr = '';
+    let maxDateStr = '';
+    matched.forEach(cfg => {
+      const attStart = cfg.attendanceStartDate || cfg.startDate;
+      const attEnd = cfg.attendanceEndDate || cfg.endDate;
+      if (attStart && (!minDateStr || attStart < minDateStr)) minDateStr = attStart;
+      if (attEnd && (!maxDateStr || attEnd > maxDateStr)) maxDateStr = attEnd;
     });
-    // If existing records exist on this date (e.g. July classes), never block viewing or updating
+
+    const minDate = minDateStr ? new Date(minDateStr + 'T00:00:00') : null;
+    const maxDate = maxDateStr ? new Date(maxDateStr + 'T00:00:00') : null;
+    const effectiveMaxStr = maxDateStr ? (maxDateStr < todayStr ? maxDateStr : todayStr) : todayStr;
+
     const recs = getAttendanceRecords(attendanceData);
     const normDate = normalizeDateStr(attendanceDate);
     const hasRecordOnDate = Object.keys(recs).some(k => extractPureDate(k) === normDate);
-    if (inRange || hasRecordOnDate) return { blocked: false, msg: '', minDate, maxDate };
-    if (selected < minDate) {
-      // Allow marking/viewing July classes before semester config start date with an advisory
-      return { blocked: false, advisory: true, msg: 'Note: This date is before configured semester start date.', minDate, maxDate };
+
+    if (normDate > todayStr) {
+      return {
+        blocked: true,
+        msg: 'Cannot mark attendance for future dates.',
+        minDateStr, maxDateStr, effectiveMaxStr, minDate, maxDate
+      };
     }
-    if (selected > maxDate) return { blocked: true, msg: 'This date is after the semester end date. Attendance cannot be marked after the semester ends.', minDate, maxDate };
-    return { blocked: false, msg: '', minDate, maxDate };
-  }, [semesterConfigs, attendanceDate, attendanceData]);
+
+    if (minDateStr && normDate < minDateStr && !hasRecordOnDate) {
+      return {
+        blocked: true,
+        msg: `Attendance cannot be marked before the configured start date (${minDateStr}) for ${selAy || 'this semester'}.`,
+        minDateStr, maxDateStr, effectiveMaxStr, minDate, maxDate
+      };
+    }
+
+    if (maxDateStr && normDate > maxDateStr && !hasRecordOnDate) {
+      return {
+        blocked: true,
+        msg: `Attendance cannot be marked after the configured end date (${maxDateStr}) for ${selAy || 'this semester'}.`,
+        minDateStr, maxDateStr, effectiveMaxStr, minDate, maxDate
+      };
+    }
+
+    return { blocked: false, msg: '', minDateStr, maxDateStr, effectiveMaxStr, minDate, maxDate };
+  }, [semesterConfigs, programme, batch, academicYear, semester, attendanceDate, attendanceData]);
+
+  // Auto-clamp attendanceDate to the configured Academic Calendar range when switching Academic Year / Semester / Batch
+  useEffect(() => {
+    if (!dateRangeInfo.minDateStr || !dateRangeInfo.maxDateStr) return;
+    const normDate = normalizeDateStr(attendanceDate);
+    if (normDate > dateRangeInfo.effectiveMaxStr) {
+      setAttendanceDate(dateRangeInfo.effectiveMaxStr);
+    } else if (normDate < dateRangeInfo.minDateStr) {
+      setAttendanceDate(dateRangeInfo.minDateStr);
+    }
+  }, [dateRangeInfo.minDateStr, dateRangeInfo.effectiveMaxStr, programme, batch, academicYear, semester]);
 
   // New Logic: Fetch subjects based on Programme and Department assignments
   useEffect(() => {
@@ -1402,21 +1493,37 @@ export default function Attendance() {
         // Populate early student array so the user never sees an empty screen
         if (Object.keys(rawMaster).filter(k => !k.startsWith('_')).length > 0 && fetchRunRef.current === runId) {
           const joiningAY = rawMaster._joiningAY || {};
+          const regNos = rawMaster._regNos || {};
           let earlyStudentArray = Object.entries(rawMaster)
             .filter(([key]) => !key.startsWith('_'))
             .filter(([reg]) => {
               if (!academicYear) return true;
-              const jAY = joiningAY[reg];
+              let jAY = joiningAY[reg];
+              if (jAY && jAY.includes("-") && Math.abs(parseInt(jAY.split("-")[1], 10) - parseInt(jAY.split("-")[0], 10)) > 1) {
+                const startMatch = jAY.match(/\b(19\d{2}|20\d{2})\b/);
+                if (startMatch) {
+                  const startYr = parseInt(startMatch[1], 10);
+                  jAY = `${startYr}-${startYr + 1}`;
+                }
+              }
               return !jAY || jAY <= academicYear;
             })
-            .map(([reg, nameVal]) => ({
-              reg,
-              name: typeof nameVal === 'object' ? (nameVal.name || 'Unknown') : nameVal,
-              hours: 0,
-              status: '',
-              percentage: "0.00"
-            }));
-          earlyStudentArray.sort((a, b) => String(a.reg).localeCompare(String(b.reg), undefined, { numeric: true, sensitivity: 'base' }));
+            .map(([reg, nameVal]) => {
+              const studentRegNo = regNos[reg] || (typeof nameVal === 'object' && nameVal !== null ? (nameVal.regNo || nameVal.registerNo || nameVal.reg_no) : '') || '';
+              return {
+                reg,
+                regNo: studentRegNo,
+                name: typeof nameVal === 'object' ? (nameVal.name || 'Unknown') : nameVal,
+                hours: 0,
+                status: '',
+                percentage: "0.00"
+              };
+            });
+          earlyStudentArray.sort((a, b) => {
+            const idA = a.regNo || a.reg;
+            const idB = b.regNo || b.reg;
+            return String(idA).localeCompare(String(idB), undefined, { numeric: true, sensitivity: 'base' });
+          });
           setMasterList({ ...rawMaster });
           setStudents(earlyStudentArray);
         }
@@ -1571,20 +1678,32 @@ export default function Attendance() {
 
         // Build default student list
         const joiningAY = rawMaster._joiningAY || {};
+        const regNos = rawMaster._regNos || {};
         let studentArray = Object.entries(rawMaster)
           .filter(([key]) => !key.startsWith('_'))
           .filter(([reg]) => {
             if (!academicYear) return true;
-            const jAY = joiningAY[reg];
+            let jAY = joiningAY[reg];
+            if (jAY && jAY.includes("-") && Math.abs(parseInt(jAY.split("-")[1], 10) - parseInt(jAY.split("-")[0], 10)) > 1) {
+              const startMatch = jAY.match(/\b(19\d{2}|20\d{2})\b/);
+              if (startMatch) {
+                const startYr = parseInt(startMatch[1], 10);
+                jAY = `${startYr}-${startYr + 1}`;
+              }
+            }
             return !jAY || jAY <= academicYear;
           })
-          .map(([reg, nameVal]) => ({
-            reg,
-            name: typeof nameVal === 'object' ? (nameVal.name || 'Unknown') : nameVal,
-            hours: 0,
-            status: '',
-            percentage: "0.00"
-          }));
+          .map(([reg, nameVal]) => {
+            const studentRegNo = regNos[reg] || secIdxData[reg]?.regNo || (typeof nameVal === 'object' && nameVal !== null ? (nameVal.regNo || nameVal.registerNo || nameVal.reg_no) : '') || '';
+            return {
+              reg,
+              regNo: studentRegNo,
+              name: typeof nameVal === 'object' ? (nameVal.name || 'Unknown') : nameVal,
+              hours: 0,
+              status: '',
+              percentage: "0.00"
+            };
+          });
 
         // Fallback: namelist doc missing/empty but attendance records hold student
         // keys — rebuild the roster from records so marking stays possible.
@@ -1612,13 +1731,17 @@ export default function Attendance() {
             derivedRegs.forEach(r => { filler[r] = derivedMap[r]; });
             rawMaster = { ...rawMaster, ...filler };
             setMasterList({ ...rawMaster });
-            studentArray = derivedRegs.map(reg => ({
-              reg,
-              name: derivedMap[reg] || reg,
-              hours: 0,
-              status: '',
-              percentage: "0.00"
-            }));
+            studentArray = derivedRegs.map(reg => {
+              const studentRegNo = regNos[reg] || secIdxData[reg]?.regNo || '';
+              return {
+                reg,
+                regNo: studentRegNo,
+                name: derivedMap[reg] || reg,
+                hours: 0,
+                status: '',
+                percentage: "0.00"
+              };
+            });
             if (fetchRunRef.current === runId) setRosterFallback({ count: derivedRegs.length });
           } else if (fetchRunRef.current === runId) {
             setRosterFallback(null);
@@ -1627,7 +1750,11 @@ export default function Attendance() {
           setRosterFallback(null);
         }
 
-        studentArray.sort((a, b) => String(a.reg).localeCompare(String(b.reg), undefined, { numeric: true, sensitivity: 'base' }));
+        studentArray.sort((a, b) => {
+          const idA = a.regNo || a.reg;
+          const idB = b.regNo || b.reg;
+          return String(idA).localeCompare(String(idB), undefined, { numeric: true, sensitivity: 'base' });
+        });
         setStudents(studentArray);
 
         const recordKeys = Object.keys(mergedRecords).sort();
@@ -1749,12 +1876,43 @@ export default function Attendance() {
     const totalH = parseInt(dateRecord?.totalHours, 10) || 1;
 
     const joiningAY = masterList._joiningAY || {};
+    const joiningSem = masterList._joiningSem || {};
+    const selSemNum = semester ? (parseInt(String(semester).replace(/\D/g, ''), 10) || null) : null;
+    const semKey = (academicYear && selSemNum != null) ? `${academicYear}_${selSemNum}` : null;
+    const statusBySem = (masterList._statusBySem && semKey) ? masterList._statusBySem[semKey] : null;
+    const studentStatus = masterList._status || {};
+    const statusByAY = (masterList._statusByAY && academicYear) ? masterList._statusByAY[academicYear] : null;
+    const inactiveFromSem = masterList._inactiveFromSem || {};
+    const regNos = masterList._regNos || {};
     const masterListObj = {};
     Object.entries(masterList)
       .filter(([key]) => !key.startsWith('_'))
       .filter(([reg]) => {
+        // Exclude if debarred / inactive from this semester onwards (e.g. from Sem 6 onwards: 6, 7, 8 excluded; 1 to 5 included)
+        const inactSem = inactiveFromSem[reg];
+        if (selSemNum != null && inactSem != null && Number(selSemNum) >= Number(inactSem)) return false;
+
+        // Exclude deactivated / inactive students
+        if (statusBySem && statusBySem[reg] !== undefined) {
+          if (statusBySem[reg] === 'inactive' || statusBySem[reg] === false) return false;
+        } else if (statusByAY && statusByAY[reg] !== undefined) {
+          if (statusByAY[reg] === 'inactive' || statusByAY[reg] === false) return false;
+        } else if (studentStatus[reg] === 'inactive' || studentStatus[reg] === false) {
+          return false;
+        }
+
+        // Exclude if student joined in a later semester
+        if (selSemNum != null && joiningSem[reg] != null && Number(joiningSem[reg]) > Number(selSemNum)) return false;
+
         if (!academicYear) return true;
-        const jAY = joiningAY[reg];
+        let jAY = joiningAY[reg];
+        if (jAY && jAY.includes("-") && Math.abs(parseInt(jAY.split("-")[1], 10) - parseInt(jAY.split("-")[0], 10)) > 1) {
+          const startMatch = jAY.match(/\b(19\d{2}|20\d{2})\b/);
+          if (startMatch) {
+            const startYr = parseInt(startMatch[1], 10);
+            jAY = `${startYr}-${startYr + 1}`;
+          }
+        }
         if (!jAY) return true;
         return jAY <= academicYear;
       })
@@ -1813,8 +1971,13 @@ export default function Attendance() {
         hours = totalH;
       }
 
+      const sRegNo = regNos[reg] || (typeof masterList[reg] === 'object' && masterList[reg] !== null ? (masterList[reg].regNo || masterList[reg].registerNo || masterList[reg].reg_no) : '') || '';
+
       return {
-        reg, name, hours,
+        reg,
+        regNo: sRegNo,
+        name,
+        hours,
         status,
         percentage: (status === 'P' && totalH > 0) ? ((hours / totalH) * 100).toFixed(2) : "0.00",
         topicTaught: stuTopic,
@@ -1824,7 +1987,11 @@ export default function Attendance() {
       };
     });
 
-    studentArray.sort((a, b) => String(a.reg).localeCompare(String(b.reg), undefined, { numeric: true, sensitivity: 'base' }));
+    studentArray.sort((a, b) => {
+      const idA = a.regNo || a.reg;
+      const idB = b.regNo || b.reg;
+      return String(idA).localeCompare(String(idB), undefined, { numeric: true, sensitivity: 'base' });
+    });
 
     // Diagnose: record holds entries but zero roster students resolve to a
     // parseable marking — the record's ID series doesn't bridge to the roster,
@@ -2099,12 +2266,20 @@ export default function Attendance() {
     });
 
     const joiningAY = masterList._joiningAY || {};
+    const regNos = masterList._regNos || {};
     const studentMap = {};
     Object.entries(masterList)
       .filter(([key]) => !key.startsWith('_'))
       .filter(([reg]) => {
         if (!academicYear) return true;
-        const jAY = joiningAY[reg];
+        let jAY = joiningAY[reg];
+        if (jAY && jAY.includes("-") && Math.abs(parseInt(jAY.split("-")[1], 10) - parseInt(jAY.split("-")[0], 10)) > 1) {
+          const startMatch = jAY.match(/\b(19\d{2}|20\d{2})\b/);
+          if (startMatch) {
+            const startYr = parseInt(startMatch[1], 10);
+            jAY = `${startYr}-${startYr + 1}`;
+          }
+        }
         if (!jAY) return true;
         return jAY <= academicYear;
       })
@@ -2115,8 +2290,10 @@ export default function Attendance() {
     const joiningDateMap = masterList?._joiningDate || {};
     const studentStats = Object.keys(studentMap).map(reg => {
       const sStats = calculateStudentStats(reg, allKeys, allRecords, joiningDateMap);
+      const sRegNo = regNos[reg] || (typeof masterList[reg] === 'object' && masterList[reg] !== null ? (masterList[reg].regNo || masterList[reg].registerNo || masterList[reg].reg_no) : '') || '';
       return {
         reg,
+        regNo: sRegNo,
         name: studentMap[reg],
         attended: sStats.attended,
         totalClasses: sStats.totalClasses,
@@ -2130,7 +2307,11 @@ export default function Attendance() {
 
     const eventDates = new Set(allKeys.filter(k => allRecords[k]?.isEvent));
 
-    studentStats.sort((a, b) => String(a.reg).localeCompare(String(b.reg), undefined, { numeric: true, sensitivity: 'base' }));
+    studentStats.sort((a, b) => {
+      const idA = a.regNo || a.reg;
+      const idB = b.regNo || b.reg;
+      return String(idA).localeCompare(String(idB), undefined, { numeric: true, sensitivity: 'base' });
+    });
 
     setReportData({ dates: allKeys, keyLabels, students: studentStats, totalClasses, eventDates });
   };
@@ -2213,7 +2394,7 @@ export default function Attendance() {
 
     const rows = reportData.students.map(s => {
       const absent = s.absent !== undefined ? s.absent : Math.max(0, s.totalClasses - s.attended - s.odCount);
-      const row = [s.reg, s.name];
+      const row = [s.regNo || s.reg, s.name];
       reportData.dates.forEach(d => row.push(s.dailyRecords[d] || '—'));
       row.push(String(s.totalClasses), String(s.attended), String(absent), String(s.odCount), `${s.percentage}%`, `${s.odPercentage}%`);
       return row;
@@ -2270,7 +2451,8 @@ export default function Attendance() {
       const absent = s.absent !== undefined ? s.absent : Math.max(0, s.totalClasses - s.attended - s.odCount);
       const row = {
         'S.No': idx + 1,
-        'Reg No': s.reg,
+        'Reg No': s.regNo || s.reg,
+        'Admission No': s.reg,
         'Student Name': s.name,
         'Total Classes': s.totalClasses,
         'Attended': s.attended,
@@ -2293,8 +2475,9 @@ export default function Attendance() {
   };
 
   const filteredStudents = students.filter(s =>
-    s.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    s.reg.toLowerCase().includes(searchTerm.toLowerCase())
+    (s.name && s.name.toLowerCase().includes(searchTerm.toLowerCase())) ||
+    (s.reg && s.reg.toLowerCase().includes(searchTerm.toLowerCase())) ||
+    (s.regNo && s.regNo.toLowerCase().includes(searchTerm.toLowerCase()))
   );
 
   const handleSaveAttendance = async () => {
@@ -2308,7 +2491,7 @@ export default function Attendance() {
       alert(dateRangeInfo.msg);
       return;
     }
-    if (attendanceDate > new Date().toISOString().split('T')[0]) {
+    if (attendanceDate > getLocalTodayStr()) {
       alert("Cannot mark attendance for future dates.");
       return;
     }
@@ -2394,10 +2577,66 @@ export default function Attendance() {
     });
     let mergedStudentsMap = { ...existingStudents, ...newStudentsMap };
 
-    // Loop through all selected periods
-    const existingRecords = getAttendanceRecords(attendanceData);
-    let updatedRecords = { ...existingRecords };
-    let nextTotal = isEventAttendance ? parseInt(totalConducted, 10) : parseInt(totalConducted, 10) + periods.length;
+    // --- Pre-Save Fresh Re-fetch & Multi-Doc Deep Merge (Guarantees zero overwrite of past data) ---
+    let freshDbRecords = {};
+    try {
+      // 1. Fresh read target doc from Firestore
+      const targetSnap = await getDoc(doc(db, "attendance", attendanceDocId));
+      if (targetSnap.exists()) {
+        const tr = getAttendanceRecords(targetSnap.data());
+        Object.entries(tr).forEach(([rk, rv]) => {
+          if (!freshDbRecords[rk]) {
+            freshDbRecords[rk] = rv;
+          } else {
+            freshDbRecords[rk] = {
+              ...rv,
+              ...freshDbRecords[rk],
+              students: smartMergeStudentsMap(freshDbRecords[rk].students, rv.students)
+            };
+          }
+        });
+      }
+
+      // 2. If target is a section doc, also read the base doc (without section) to preserve historical pre-section periods
+      if (sectionSuffix) {
+        const baseDocId = `${progKey}_${sanitizeKey(department)}_${sanitizeKey(batch)}_${sanitizeKey(academicYear)}_${semNum}_${selectedSubjectObj.code}`;
+        const baseSnap = await getDoc(doc(db, "attendance", baseDocId));
+        if (baseSnap.exists()) {
+          const br = getAttendanceRecords(baseSnap.data());
+          Object.entries(br).forEach(([rk, rv]) => {
+            if (!freshDbRecords[rk]) {
+              freshDbRecords[rk] = rv;
+            } else {
+              freshDbRecords[rk] = {
+                ...rv,
+                ...freshDbRecords[rk],
+                students: smartMergeStudentsMap(freshDbRecords[rk].students, rv.students)
+              };
+            }
+          });
+        }
+      }
+    } catch (e) {
+      console.warn("[Attendance] Pre-save fresh fetch error:", e);
+    }
+
+    // Combine local in-memory records with fresh DB records so historical data is never wiped
+    const existingLocalRecords = getAttendanceRecords(attendanceData);
+    let updatedRecords = {};
+    Object.entries(existingLocalRecords).forEach(([rk, rv]) => {
+      updatedRecords[rk] = rv;
+    });
+    Object.entries(freshDbRecords).forEach(([rk, rv]) => {
+      if (!updatedRecords[rk]) {
+        updatedRecords[rk] = rv;
+      } else {
+        updatedRecords[rk] = {
+          ...rv,
+          ...updatedRecords[rk],
+          students: smartMergeStudentsMap(updatedRecords[rk].students, rv.students)
+        };
+      }
+    });
 
     for (const p of periods) {
       const dateRecord = {
@@ -2418,13 +2657,15 @@ export default function Attendance() {
       updatedRecords[recordKey] = dateRecord;
     }
 
+    const nonEventCount = Object.values(updatedRecords).filter(r => !r.isEvent).length;
+    const nextTotal = nonEventCount;
+
     try {
       const payload = prepareAttendancePayload(updatedRecords, {
         _meta: { totalHours: nextTotal, updatedAt: new Date().toISOString() }
       });
 
       await setDoc(doc(db, "attendance", attendanceDocId), payload, { merge: true });
-      alert(`Attendance for ${attendanceDate} (Periods: ${periods.join(', ')}) saved successfully!`);
 
       const newRecordKeys = Object.keys(updatedRecords).sort();
       setRecordDates(newRecordKeys);
@@ -2441,8 +2682,15 @@ export default function Attendance() {
         const savedRec = updatedRecords[`${attendanceDate}_P${firstP}`];
         if (savedRec) setCurrentRecordData(savedRec);
       }
-    } catch (err) { console.error(err); alert("Failed to save records."); }
-    setSaving(false);
+
+      setSaving(false);
+      const savedMsg = `Attendance for ${attendanceDate} (Periods: ${periods.join(', ')}) saved successfully!`;
+      setTimeout(() => alert(savedMsg), 50);
+    } catch (err) {
+      console.error(err);
+      setSaving(false);
+      setTimeout(() => alert("Failed to save records."), 50);
+    }
   };
 
   const handleClearAttendance = async (periodToClear) => {
@@ -2458,13 +2706,27 @@ export default function Attendance() {
       const sectionSuffix = section ? `_${sanitizeKey(section)}` : '';
       const attendanceDocId = `${progKey}_${sanitizeKey(department)}_${sanitizeKey(batch)}_${sanitizeKey(academicYear)}_${semNum}_${selectedSubjectObj.code}${sectionSuffix}`;
 
-      const updatedRecords = { ...getAttendanceRecords(attendanceData) };
+      // Pre-clear fresh fetch so clearing one period never wipes other periods
+      let freshDbRecords = {};
+      try {
+        const targetSnap = await getDoc(doc(db, "attendance", attendanceDocId));
+        if (targetSnap.exists()) {
+          freshDbRecords = getAttendanceRecords(targetSnap.data());
+        }
+      } catch (e) {
+        console.warn("[Attendance] Pre-clear fetch error:", e);
+      }
+
+      const updatedRecords = { ...getAttendanceRecords(attendanceData), ...freshDbRecords };
       delete updatedRecords[recordKey];
 
-      const payload = prepareAttendancePayload(updatedRecords);
+      const nonEventCount = Object.values(updatedRecords).filter(r => !r.isEvent).length;
+      const payload = prepareAttendancePayload(updatedRecords, {
+        _meta: { totalHours: nonEventCount, updatedAt: new Date().toISOString() }
+      });
       await setDoc(doc(db, "attendance", attendanceDocId), payload, { merge: true });
 
-      setAttendanceData(prev => ({ ...prev, ...payload, records: updatedRecords }));
+      setAttendanceData(prev => ({ ...prev, ...payload, records: updatedRecords, _meta: { totalHours: nonEventCount } }));
       setRecordDates(Object.keys(updatedRecords).sort());
       setCurrentRecordData(null);
       setTopicTaught("");
@@ -2476,9 +2738,14 @@ export default function Attendance() {
         hours: 0,
         percentage: "0.00"
       })));
-      alert(`Attendance for ${attendanceDate} (Period ${periodToClear}) cleared.`);
-    } catch (err) { console.error(err); alert("Failed to clear attendance."); }
-    setSaving(false);
+      setSaving(false);
+      const clearedMsg = `Attendance for ${attendanceDate} (Period ${periodToClear}) cleared.`;
+      setTimeout(() => alert(clearedMsg), 50);
+    } catch (err) {
+      console.error(err);
+      setSaving(false);
+      setTimeout(() => alert("Failed to clear attendance."), 50);
+    }
   };
 
   const handleExport = () => {
@@ -2657,13 +2924,18 @@ export default function Attendance() {
                 setEventName("");
                 setPeriodConflict(null);
               }}
-                min={dateRangeInfo.minDate ? dateRangeInfo.minDate.toISOString().split('T')[0] : undefined}
-                max={new Date().toISOString().split('T')[0]}
+                min={dateRangeInfo.minDateStr || undefined}
+                max={dateRangeInfo.effectiveMaxStr}
                 className={`w-full bg-gradient-to-r from-blue-50 to-indigo-50/50 border rounded-xl px-3.5 py-2.5 text-xs font-bold outline-none focus:ring-2 transition-all ${dateRangeInfo.blocked
                   ? 'border-rose-300 text-rose-600 focus:ring-rose-500/40'
                   : 'border-blue-200 text-blue-700 focus:ring-blue-500/40'
                   }`}
               />
+              {dateRangeInfo.minDateStr && dateRangeInfo.maxDateStr && (
+                <p className="text-[10px] font-semibold text-slate-500 mt-1 px-0.5">
+                  Allowed Range ({academicYear || 'Semester'}): <span className="font-mono text-blue-700">{dateRangeInfo.minDateStr} → {dateRangeInfo.maxDateStr}</span>
+                </p>
+              )}
               {dateRangeInfo.blocked && (
                 <p className="text-[10px] font-bold text-rose-600 mt-1 flex items-center gap-1">
                   <AlertCircle size={12} /> {dateRangeInfo.msg}
@@ -2959,7 +3231,12 @@ export default function Attendance() {
                   {filteredStudents.map(s => (
                     <tr key={s.reg} className="group transition-all duration-150 hover:bg-indigo-50/40">
                       <td className="px-5 py-3.5">
-                        <span className="text-xs font-bold text-slate-500 font-mono">{s.reg}</span>
+                        <div className="flex flex-col">
+                          <span className="text-xs font-bold text-slate-700 font-mono">{s.regNo || s.reg}</span>
+                          {s.regNo && s.regNo !== s.reg && (
+                            <span className="text-[10px] font-medium text-slate-400 font-mono">Adm: {s.reg}</span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-5 py-3.5">
                         <span className="text-sm font-semibold text-slate-800">{s.name}</span>
@@ -3199,7 +3476,14 @@ export default function Attendance() {
                         const absent = s.absent !== undefined ? s.absent : Math.max(0, s.totalClasses - s.attended - s.odCount);
                         return (
                           <tr key={s.reg} className="hover:bg-amber-50/40 transition-all duration-150">
-                            <td className="px-5 py-3.5"><span className="text-xs font-bold text-slate-500 font-mono">{s.reg}</span></td>
+                            <td className="px-5 py-3.5">
+                              <div className="flex flex-col">
+                                <span className="text-xs font-bold text-slate-700 font-mono">{s.regNo || s.reg}</span>
+                                {s.regNo && s.regNo !== s.reg && (
+                                  <span className="text-[10px] font-medium text-slate-400 font-mono">Adm: {s.reg}</span>
+                                )}
+                              </div>
+                            </td>
                             <td className="px-5 py-3.5"><span className="text-sm font-semibold text-slate-800">{s.name}</span></td>
                             <td className="px-4 py-3.5 text-center text-xs font-black text-blue-700">{s.totalClasses}</td>
                             <td className="px-4 py-3.5 text-center text-xs font-black text-emerald-700">{s.attended}</td>
@@ -3271,6 +3555,8 @@ export default function Attendance() {
                     <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-widest px-0.5">From Date</label>
                     <input
                       type="date"
+                      min={dateRangeInfo.minDateStr || undefined}
+                      max={dateRangeInfo.maxDateStr || undefined}
                       value={reportFromDate}
                       onChange={e => setReportFromDate(e.target.value)}
                       className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all"
@@ -3280,6 +3566,8 @@ export default function Attendance() {
                     <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-widest px-0.5">To Date</label>
                     <input
                       type="date"
+                      min={dateRangeInfo.minDateStr || undefined}
+                      max={dateRangeInfo.maxDateStr || undefined}
                       value={reportToDate}
                       onChange={e => setReportToDate(e.target.value)}
                       className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all"
@@ -3289,6 +3577,18 @@ export default function Attendance() {
 
                 {/* Quick Presets */}
                 <div className="flex items-center gap-2 pt-1 flex-wrap">
+                  {dateRangeInfo.minDateStr && dateRangeInfo.maxDateStr && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReportFromDate(dateRangeInfo.minDateStr);
+                        setReportToDate(dateRangeInfo.maxDateStr);
+                      }}
+                      className="px-2.5 py-1 text-[10px] font-bold bg-emerald-100 text-emerald-700 hover:bg-emerald-200 rounded-lg transition-all"
+                    >
+                      Configured Semester ({dateRangeInfo.minDateStr} → {dateRangeInfo.maxDateStr})
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -3350,6 +3650,24 @@ export default function Attendance() {
                   <CalendarCheck2 size={14} />
                   Generate Report
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Full-Page Blocking Loading Overlay while Saving/Clearing Attendance */}
+        {saving && (
+          <div className="fixed inset-0 z-[9999] bg-slate-900/55 backdrop-blur-sm flex items-center justify-center p-4 cursor-wait select-none">
+            <div className="bg-white rounded-3xl shadow-2xl border border-slate-100 px-8 py-7 max-w-sm w-full flex flex-col items-center text-center gap-4 animate-in zoom-in-95 duration-150">
+              <div className="relative w-14 h-14 flex items-center justify-center">
+                <div className="absolute inset-0 rounded-full border-4 border-emerald-100" />
+                <div className="w-14 h-14 rounded-full border-4 border-emerald-600 border-t-transparent animate-spin" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-black text-slate-800 tracking-tight">Saving Attendance...</h3>
+                <p className="text-xs font-medium text-slate-500 leading-relaxed">
+                  Please wait until the attendance records are completely saved. Do not refresh or change filters.
+                </p>
               </div>
             </div>
           </div>

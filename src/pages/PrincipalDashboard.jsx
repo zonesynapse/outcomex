@@ -6,16 +6,17 @@ import {
   UserCheck, Library, Activity, Zap, FileText, Clock,
   Calendar, DollarSign, Target, Award, BarChart3, Bell,
   ChevronRight, School, MapPin, X, User, Megaphone, Loader2, Globe, Building2, Pencil, CalendarCheck2,
-  Bus
+  Bus, Percent, Paperclip, IndianRupee, Download, Check, BadgeCheck
 } from "lucide-react";
 import Layout from "../components/Layout";
 import StatusBadge from "../components/StatusBadge";
 import AddEnquiryModal from "../components/AddEnquiryModal";
 import PrincipalIAScheduleView from "./PrincipalIAScheduleView";
+import FeedbackSurveyManager from "../components/FeedbackSurveyManager";
 import { getEnquiriesRealtime, updateEnquiry, getEnquiryById } from "../services/enquiryService";
 import { useDepartments } from "../hooks/useDepartments";
 import { db } from "../firebase";
-import { collection, getDocs, query, where, getCountFromServer, doc, getDoc, setDoc, updateDoc, onSnapshot } from "firebase/firestore";
+import { collection, getDocs, query, where, getCountFromServer, doc, getDoc, setDoc, updateDoc, onSnapshot, Timestamp } from "firebase/firestore";
 import { formatProgrammeKey, sanitizeKey as sanitizeKeyUtils, getAttendanceRecords } from "../lib/utils";
 import { getCanonicalDept, parseStudentDoc } from "./FeeDashboard";
 import { isBatchMatch, isProgMatch } from "../utils/feeAllocation";
@@ -97,6 +98,154 @@ export default function PrincipalDashboard() {
   const [pendingTransportCount, setPendingTransportCount] = useState(1);
   const [showIAScheduleModal, setShowIAScheduleModal] = useState(false);
   const [pendingAppraisals, setPendingAppraisals] = useState([]);
+
+  // Fee Concession Approvals state (real-time from fee_concessions)
+  const [feeConcessions, setFeeConcessions] = useState([]);
+  const [concessionFilter, setConcessionFilter] = useState("pending");
+  const [concessionEditModal, setConcessionEditModal] = useState({
+    open: false,
+    item: null,
+    amount: "",
+    percentage: "",
+    type: "Merit",
+    remarks: "",
+    saving: false
+  });
+  const [concessionRejectModal, setConcessionRejectModal] = useState({
+    open: false,
+    item: null,
+    reason: "",
+    saving: false
+  });
+  const [concessionProofModal, setConcessionProofModal] = useState({
+    open: false,
+    url: "",
+    name: "",
+    type: ""
+  });
+  const [concessionActionId, setConcessionActionId] = useState(null);
+
+  useEffect(() => {
+    const unsub = onSnapshot(collection(db, "fee_concessions"), (snap) => {
+      const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      list.sort((a, b) => {
+        const rank = (s) => (s === "pending" ? 0 : s === "approved" ? 1 : 2);
+        const rA = rank(a.status || "approved");
+        const rB = rank(b.status || "approved");
+        if (rA !== rB) return rA - rB;
+        const tA = a.createdAt?.toMillis?.() || a.appliedAt?.toMillis?.() || 0;
+        const tB = b.createdAt?.toMillis?.() || b.appliedAt?.toMillis?.() || 0;
+        return tB - tA;
+      });
+      setFeeConcessions(list);
+    }, (err) => {
+      console.warn("Fee concessions listener error:", err);
+    });
+    return () => unsub();
+  }, []);
+
+  const concessionCounts = useMemo(() => {
+    const pending = feeConcessions.filter(c => c.status === "pending").length;
+    const approved = feeConcessions.filter(c => c.status === "approved" || !c.status).length;
+    const rejected = feeConcessions.filter(c => c.status === "rejected").length;
+    return { pending, approved, rejected, all: feeConcessions.length };
+  }, [feeConcessions]);
+
+  const filteredFeeConcessions = useMemo(() => {
+    if (concessionFilter === "all") return feeConcessions;
+    if (concessionFilter === "approved") return feeConcessions.filter(c => c.status === "approved" || !c.status);
+    return feeConcessions.filter(c => c.status === concessionFilter);
+  }, [feeConcessions, concessionFilter]);
+
+  const handleApproveConcession = async (item) => {
+    if (!item?.id) return;
+    setConcessionActionId(item.id);
+    try {
+      await updateDoc(doc(db, "fee_concessions", item.id), {
+        status: "approved",
+        approvedAt: Timestamp.now(),
+        approvedBy: "Principal",
+        updatedAt: Timestamp.now()
+      });
+      setToast({ show: true, message: `Approved concession of ₹${(Number(item.amount) || 0).toLocaleString()} for ${item.studentName}`, type: "success" });
+      setTimeout(() => setToast(t => ({ ...t, show: false })), 3500);
+    } catch (err) {
+      console.error("Approve concession error:", err);
+      setToast({ show: true, message: "Failed to approve concession", type: "error" });
+      setTimeout(() => setToast(t => ({ ...t, show: false })), 3500);
+    } finally {
+      setConcessionActionId(null);
+    }
+  };
+
+  const handleOpenEditConcession = (item) => {
+    setConcessionEditModal({
+      open: true,
+      item,
+      amount: item.amount ? String(item.amount) : "",
+      percentage: item.percentage ? String(item.percentage) : "",
+      type: item.type || "Merit",
+      remarks: item.remarks || "",
+      saving: false
+    });
+  };
+
+  const handleSaveAndApproveConcession = async () => {
+    const item = concessionEditModal.item;
+    if (!item?.id) return;
+    const newAmt = Number(concessionEditModal.amount) || 0;
+    const newPct = Number(concessionEditModal.percentage) || 0;
+    if (newAmt <= 0 && newPct <= 0) {
+      setToast({ show: true, message: "Please enter a valid concession amount or percentage", type: "error" });
+      setTimeout(() => setToast(t => ({ ...t, show: false })), 3500);
+      return;
+    }
+    setConcessionEditModal(prev => ({ ...prev, saving: true }));
+    try {
+      await updateDoc(doc(db, "fee_concessions", item.id), {
+        amount: newAmt,
+        percentage: newPct,
+        type: concessionEditModal.type || item.type || "Merit",
+        remarks: concessionEditModal.remarks || "",
+        editedByPrincipal: true,
+        status: "approved",
+        approvedAt: Timestamp.now(),
+        approvedBy: "Principal",
+        updatedAt: Timestamp.now()
+      });
+      setConcessionEditModal({ open: false, item: null, amount: "", percentage: "", type: "Merit", remarks: "", saving: false });
+      setToast({ show: true, message: `Updated & approved concession of ₹${newAmt.toLocaleString()} for ${item.studentName}`, type: "success" });
+      setTimeout(() => setToast(t => ({ ...t, show: false })), 3500);
+    } catch (err) {
+      console.error("Save & approve concession error:", err);
+      setConcessionEditModal(prev => ({ ...prev, saving: false }));
+      setToast({ show: true, message: "Failed to update concession", type: "error" });
+      setTimeout(() => setToast(t => ({ ...t, show: false })), 3500);
+    }
+  };
+
+  const handleRejectConcession = async () => {
+    const item = concessionRejectModal.item;
+    if (!item?.id) return;
+    setConcessionRejectModal(prev => ({ ...prev, saving: true }));
+    try {
+      await updateDoc(doc(db, "fee_concessions", item.id), {
+        status: "rejected",
+        rejectionReason: concessionRejectModal.reason || "Rejected by Principal",
+        rejectedAt: Timestamp.now(),
+        rejectedBy: "Principal",
+        updatedAt: Timestamp.now()
+      });
+      setConcessionRejectModal({ open: false, item: null, reason: "", saving: false });
+      setToast({ show: true, message: `Rejected concession for ${item.studentName}`, type: "success" });
+      setTimeout(() => setToast(t => ({ ...t, show: false })), 3500);
+    } catch (err) {
+      console.error("Reject concession error:", err);
+      setConcessionRejectModal(prev => ({ ...prev, saving: false }));
+      setToast({ show: true, message: "Failed to reject concession", type: "error" });
+      setTimeout(() => setToast(t => ({ ...t, show: false })), 3500);
+    }
+  };
 
   // Fetch pending transport applications awaiting Principal sanction
   useEffect(() => {
@@ -738,6 +887,7 @@ export default function PrincipalDashboard() {
     studentsList.forEach(d => {
       const { batch, department, programme, section } = parseStudentDoc(d.id, d);
       const studentDataMap = d._student_data || {};
+      const regNosMap = d._regNos || {};
 
       Object.entries(d).forEach(([k, val]) => {
         if (k.startsWith("_") || k === "id") return;
@@ -745,6 +895,7 @@ export default function PrincipalDashboard() {
         if (!reg) return;
         const regKey = reg.toUpperCase();
         const extra = studentDataMap[reg] || {};
+        const displayReg = (regNosMap[reg] ? String(regNosMap[reg]).trim() : "") || extra.regNo || reg;
 
         let sName = "";
         if (typeof val === "object" && val !== null) {
@@ -761,7 +912,8 @@ export default function PrincipalDashboard() {
 
         studentMap.set(regKey, {
           id: reg,
-          regNo: reg,
+          admissionNo: reg,
+          regNo: displayReg,
           name: sName || reg,
           department: stuDept || "General",
           batch: stuBatch || "Unknown",
@@ -913,7 +1065,17 @@ export default function PrincipalDashboard() {
         [regNo]: name,
         _order: order,
         _meta: { ...(existingData._meta || {}), department: app.department },
-        _joiningAY: { ...joiningAY, [regNo]: app.academicYear || "" },
+        _joiningAY: (() => {
+          let resolvedAY = app.academicYear || "";
+          if (!resolvedAY || (resolvedAY.includes("-") && Math.abs(parseInt(resolvedAY.split("-")[1], 10) - parseInt(resolvedAY.split("-")[0], 10)) > 1)) {
+            const startYearMatch = String(app.batch || resolvedAY).match(/\b(19\d{2}|20\d{2})\b/);
+            if (startYearMatch) {
+              const startYr = parseInt(startYearMatch[1], 10);
+              resolvedAY = `${startYr}-${startYr + 1}`;
+            }
+          }
+          return { ...joiningAY, [regNo]: resolvedAY || "" };
+        })(),
         _joiningDate: { ...joiningDate, [regNo]: joinDateStr }
       });
     } catch (err) {
@@ -1444,6 +1606,223 @@ export default function PrincipalDashboard() {
             </div>
           </div>
 
+          {/* Fee Concession Approvals Table */}
+          <div className="bg-white rounded-3xl border border-zinc-200 shadow-sm overflow-hidden">
+            <div className="px-6 py-5 border-b border-zinc-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-gradient-to-r from-purple-50/70 via-white to-indigo-50/50">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
+                  <Percent size={20} />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-lg font-bold text-zinc-900">Fee Concession Approvals</h2>
+                    {concessionCounts.pending > 0 && (
+                      <span className="px-2.5 py-0.5 bg-amber-100 text-amber-800 border border-amber-200 rounded-full text-xs font-black">
+                        {concessionCounts.pending} Pending
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Review student fee concession requests, verify proof documents, and approve, edit, or reject before fee deduction.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 bg-zinc-100 p-1 rounded-xl border border-zinc-200">
+                {[
+                  { id: "pending", label: "Pending", count: concessionCounts.pending },
+                  { id: "rejected", label: "Rejected", count: concessionCounts.rejected }
+                ].map(tab => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setConcessionFilter(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                      concessionFilter === tab.id
+                        ? "bg-white text-[#120c7a] shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800"
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className={`px-1.5 py-0.2 rounded-md text-[10px] ${
+                      concessionFilter === tab.id ? "bg-purple-100 text-purple-800" : "bg-zinc-200/70 text-zinc-600"
+                    }`}>
+                      {tab.count}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-zinc-50 border-b border-zinc-200 text-[10px] font-bold text-zinc-500 uppercase tracking-wider">
+                    <th className="px-4 py-3">Reg / App No</th>
+                    <th className="px-4 py-3">Student Name</th>
+                    <th className="px-4 py-3">Department</th>
+                    <th className="px-4 py-3">Fee Head &amp; Academic Year</th>
+                    <th className="px-4 py-3 text-right">Current Fee</th>
+                    <th className="px-4 py-3 text-right">Concession</th>
+                    <th className="px-4 py-3 text-right">Net Payable</th>
+                    <th className="px-4 py-3">Type &amp; Remarks</th>
+                    <th className="px-4 py-3 text-center">Proof</th>
+                    <th className="px-4 py-3 text-center">Status</th>
+                    <th className="px-4 py-3 text-center">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 text-xs">
+                  {filteredFeeConcessions.length === 0 ? (
+                    <tr>
+                      <td colSpan={11} className="px-4 py-10 text-center text-zinc-400 text-sm">
+                        No {concessionFilter !== "all" ? concessionFilter : ""} fee concession requests found.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredFeeConcessions.map((c) => {
+                      const currentFee = Number(c.configuredFeeTotal) || 0;
+                      const concAmt = Number(c.amount) || 0;
+                      const netPayable = currentFee > 0 ? Math.max(0, currentFee - concAmt) : null;
+                      const isPending = c.status === "pending";
+                      const isApproved = c.status === "approved" || !c.status;
+                      const isRejected = c.status === "rejected";
+                      const isBusy = concessionActionId === c.id;
+
+                      return (
+                        <tr key={c.id} className={`hover:bg-zinc-50/70 transition-colors ${isPending ? "bg-amber-50/20" : ""}`}>
+                          <td className="px-4 py-3.5 font-mono font-bold text-[#120c7a] whitespace-nowrap">
+                            {c.regNo || c.examNumber || c.applicationNo || "—"}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <p className="font-bold text-zinc-900">{c.studentName || c.name || "—"}</p>
+                            <p className="text-[10px] text-zinc-400">
+                              {c.programme || ""}{c.batch ? ` • Batch ${c.batch}` : ""}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3.5 text-zinc-700 font-medium">
+                            {c.department || "—"}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <div className="flex flex-wrap gap-1 mb-1">
+                              {c.feeHead ? (
+                                String(c.feeHead).split(",").map((fh, idx) => (
+                                  <span key={idx} className="px-2 py-0.5 bg-indigo-50 text-[#120c7a] rounded-md text-[10px] font-bold border border-indigo-200 whitespace-nowrap">
+                                    {fh.trim()}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="text-zinc-400 text-[10px]">All Heads</span>
+                              )}
+                            </div>
+                            <span className="text-[10px] text-zinc-500 font-semibold block">
+                              {c.academicYear === "ALL" || !c.academicYear ? "All Years (Full Degree)" : `AY: ${c.academicYear}`}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3.5 text-right font-bold text-zinc-700 whitespace-nowrap">
+                            {currentFee > 0 ? `₹${currentFee.toLocaleString()}` : "—"}
+                          </td>
+                          <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                            <span className="font-black text-purple-700 text-sm">₹{concAmt.toLocaleString()}</span>
+                            {Number(c.percentage) > 0 && (
+                              <span className="block text-[10px] font-bold text-purple-500">({c.percentage}%)</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3.5 text-right font-bold text-emerald-700 whitespace-nowrap">
+                            {netPayable !== null ? `₹${netPayable.toLocaleString()}` : "—"}
+                          </td>
+                          <td className="px-4 py-3.5 max-w-[200px]">
+                            <span className="px-2 py-0.5 bg-purple-50 text-purple-700 rounded-md text-[10px] font-bold border border-purple-200 inline-block">
+                              {c.type || "Merit"}
+                            </span>
+                            {c.remarks && (
+                              <p className="text-[11px] text-zinc-500 mt-1 line-clamp-2" title={c.remarks}>
+                                {c.remarks}
+                              </p>
+                            )}
+                            {c.editedByPrincipal && (
+                              <span className="text-[9px] font-bold text-indigo-600 block mt-0.5">Edited by Principal</span>
+                            )}
+                            {isRejected && c.rejectionReason && (
+                              <span className="text-[10px] text-red-600 font-semibold block mt-0.5">Reason: {c.rejectionReason}</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3.5 text-center whitespace-nowrap">
+                            {c.documentUrl ? (
+                              <button
+                                type="button"
+                                onClick={() => setConcessionProofModal({
+                                  open: true,
+                                  url: c.documentUrl,
+                                  name: c.documentName || "Concession Proof",
+                                  type: c.documentType || ""
+                                })}
+                                className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-bold rounded-lg border border-blue-200 inline-flex items-center gap-1 transition-colors cursor-pointer"
+                              >
+                                <Paperclip size={12} />
+                                <span>View Proof</span>
+                              </button>
+                            ) : (
+                              <span className="text-zinc-300 text-xs">No Proof</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3.5 text-center whitespace-nowrap">
+                            <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold border uppercase ${
+                              isApproved
+                                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                : isRejected
+                                  ? "bg-red-50 text-red-700 border-red-200"
+                                  : "bg-amber-50 text-amber-800 border-amber-200"
+                            }`}>
+                              {isPending ? "Pending" : isApproved ? "Approved" : "Rejected"}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3.5 text-center whitespace-nowrap">
+                            <div className="flex items-center justify-center gap-1.5">
+                              {!isApproved && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleApproveConcession(c)}
+                                  title="Approve Concession"
+                                  className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold inline-flex items-center gap-1 shadow-xs transition-all cursor-pointer disabled:opacity-50"
+                                >
+                                  <Check size={12} />
+                                  <span>Approve</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleOpenEditConcession(c)}
+                                title={isApproved ? "Edit Concession" : "Edit & Approve Concession"}
+                                className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-[#120c7a] border border-indigo-200 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                <Pencil size={12} />
+                                <span>{isApproved ? "Edit" : "Edit & Approve"}</span>
+                              </button>
+                              {!isRejected && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setConcessionRejectModal({ open: true, item: c, reason: "", saving: false })}
+                                  title="Reject Concession"
+                                  className="px-2.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-all cursor-pointer disabled:opacity-50"
+                                >
+                                  <XCircle size={12} />
+                                  <span>Reject</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           {/* Admission Pending Approvals */}
           <div className="mb-8">
             <div className="flex items-center justify-between mb-4">
@@ -1683,6 +2062,13 @@ export default function PrincipalDashboard() {
               })}
             </div>
           </div>
+
+          {/* ═══ Student Course Feedback Survey Results (All Departments, Anonymous) ═══ */}
+          <FeedbackSurveyManager
+            canCreate={false}
+            canViewResponses={true}
+            roleLabel="Principal"
+          />
 
         </div>
 
@@ -3806,6 +4192,224 @@ export default function PrincipalDashboard() {
                 hideApproved={true} 
                 onPendingCountChange={setPendingIACount} 
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit & Approve Fee Concession Modal */}
+      {concessionEditModal.open && concessionEditModal.item && (
+        <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setConcessionEditModal(prev => ({ ...prev, open: false }))}>
+          <div className="bg-white rounded-3xl shadow-2xl border border-zinc-200 w-full max-w-lg overflow-hidden" onClick={e => e.stopPropagation()}>
+            <div className="px-6 py-4 border-b border-zinc-100 flex items-center justify-between bg-zinc-50">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-indigo-100 text-[#120c7a] flex items-center justify-center font-bold">
+                  <Percent size={17} />
+                </div>
+                <div>
+                  <h3 className="font-bold text-zinc-900 text-sm">Edit &amp; Approve Concession</h3>
+                  <p className="text-[11px] text-zinc-500">
+                    {concessionEditModal.item.studentName} ({concessionEditModal.item.regNo || concessionEditModal.item.applicationNo || "—"})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConcessionEditModal(prev => ({ ...prev, open: false }))}
+                className="p-1.5 hover:bg-zinc-200 rounded-xl text-zinc-400 hover:text-zinc-700 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div className="p-3.5 bg-indigo-50/60 border border-indigo-200 rounded-2xl grid grid-cols-2 gap-3 text-xs">
+                <div>
+                  <span className="text-[10px] font-bold text-zinc-400 uppercase block">Department</span>
+                  <span className="font-bold text-zinc-800">{concessionEditModal.item.department || "—"}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold text-zinc-400 uppercase block">Fee Head(s)</span>
+                  <span className="font-bold text-[#120c7a]">{concessionEditModal.item.feeHead || "All Heads"}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold text-zinc-400 uppercase block">Applicable Years</span>
+                  <span className="font-semibold text-zinc-700">{concessionEditModal.item.academicYear || "ALL"}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold text-zinc-400 uppercase block">Current Configured Fee</span>
+                  <span className="font-black text-zinc-900">
+                    {Number(concessionEditModal.item.configuredFeeTotal) > 0
+                      ? `₹${Number(concessionEditModal.item.configuredFeeTotal).toLocaleString()}`
+                      : "—"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="text-[10px] font-bold text-zinc-500 uppercase block mb-1">Concession Amount (₹) *</label>
+                  <div className="relative">
+                    <IndianRupee size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+                    <input
+                      type="number"
+                      value={concessionEditModal.amount}
+                      onChange={e => setConcessionEditModal(prev => ({ ...prev, amount: e.target.value }))}
+                      className="w-full pl-8 pr-3 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-sm font-bold outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-zinc-500 uppercase block mb-1">Percentage (%)</label>
+                  <div className="relative">
+                    <Percent size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      value={concessionEditModal.percentage}
+                      onChange={e => {
+                        const pct = Number(e.target.value);
+                        const cfgTotal = Number(concessionEditModal.item.configuredFeeTotal) || 0;
+                        const nextAmt = cfgTotal > 0 && pct > 0 ? String(Math.round((cfgTotal * pct) / 100)) : concessionEditModal.amount;
+                        setConcessionEditModal(prev => ({ ...prev, percentage: e.target.value, amount: nextAmt }));
+                      }}
+                      className="w-full pl-8 pr-3 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-sm font-bold outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-zinc-500 uppercase block mb-1">Concession Type</label>
+                <input
+                  type="text"
+                  value={concessionEditModal.type}
+                  onChange={e => setConcessionEditModal(prev => ({ ...prev, type: e.target.value }))}
+                  className="w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-sm font-medium outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-zinc-500 uppercase block mb-1">Principal Remarks</label>
+                <textarea
+                  rows={2}
+                  value={concessionEditModal.remarks}
+                  onChange={e => setConcessionEditModal(prev => ({ ...prev, remarks: e.target.value }))}
+                  placeholder="Optional approval note or reason for modification..."
+                  className="w-full px-3.5 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-sm font-medium outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600"
+                />
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-zinc-100 flex justify-end gap-2.5 bg-zinc-50/70">
+              <button
+                type="button"
+                onClick={() => setConcessionEditModal(prev => ({ ...prev, open: false }))}
+                className="px-4 py-2 text-xs font-bold text-zinc-600 hover:bg-zinc-200/70 rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={concessionEditModal.saving}
+                onClick={handleSaveAndApproveConcession}
+                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-md cursor-pointer disabled:opacity-50"
+              >
+                <BadgeCheck size={15} />
+                <span>{concessionEditModal.saving ? "Saving..." : "Save & Approve Concession"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reject Fee Concession Modal */}
+      {concessionRejectModal.open && concessionRejectModal.item && (
+        <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setConcessionRejectModal(prev => ({ ...prev, open: false }))}>
+          <div className="bg-white rounded-3xl shadow-2xl border border-zinc-200 w-full max-w-md overflow-hidden" onClick={e => e.stopPropagation()}>
+            <div className="px-6 py-4 border-b border-zinc-100 flex items-center justify-between bg-red-50/50">
+              <div className="flex items-center gap-2">
+                <XCircle size={18} className="text-red-600" />
+                <h3 className="font-bold text-zinc-900 text-sm">Reject Fee Concession</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConcessionRejectModal(prev => ({ ...prev, open: false }))}
+                className="p-1.5 hover:bg-zinc-200 rounded-xl text-zinc-400 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-6 space-y-3">
+              <p className="text-xs text-zinc-600">
+                Rejecting ₹{(Number(concessionRejectModal.item.amount) || 0).toLocaleString()} concession for{" "}
+                <span className="font-bold text-zinc-900">{concessionRejectModal.item.studentName}</span>.
+              </p>
+              <div>
+                <label className="text-[10px] font-bold text-zinc-500 uppercase block mb-1">Rejection Reason</label>
+                <textarea
+                  rows={3}
+                  value={concessionRejectModal.reason}
+                  onChange={e => setConcessionRejectModal(prev => ({ ...prev, reason: e.target.value }))}
+                  placeholder="Enter reason for rejecting this concession request..."
+                  className="w-full px-3.5 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-sm outline-none focus:ring-4 focus:ring-red-100 focus:border-red-500"
+                />
+              </div>
+            </div>
+            <div className="px-6 py-4 border-t border-zinc-100 flex justify-end gap-2.5 bg-zinc-50">
+              <button
+                type="button"
+                onClick={() => setConcessionRejectModal(prev => ({ ...prev, open: false }))}
+                className="px-4 py-2 text-xs font-bold text-zinc-600 hover:bg-zinc-200/70 rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={concessionRejectModal.saving}
+                onClick={handleRejectConcession}
+                className="px-5 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
+              >
+                {concessionRejectModal.saving ? "Rejecting..." : "Confirm Reject"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Proof Document Preview Modal */}
+      {concessionProofModal.open && (
+        <div className="fixed inset-0 z-[110] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setConcessionProofModal({ open: false, url: "", name: "", type: "" })}>
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
+            <div className="px-6 py-4 border-b border-zinc-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <FileText size={18} className="text-[#120c7a]" />
+                <h3 className="font-bold text-zinc-800 text-sm truncate">{concessionProofModal.name || "Supporting Proof"}</h3>
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href={concessionProofModal.url}
+                  download={concessionProofModal.name || "proof_document"}
+                  className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold rounded-lg flex items-center gap-1"
+                >
+                  <Download size={13} /> Download
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setConcessionProofModal({ open: false, url: "", name: "", type: "" })}
+                  className="p-1.5 hover:bg-zinc-100 rounded-xl text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+            <div className="p-4 flex-1 overflow-auto bg-zinc-50 flex items-center justify-center min-h-[320px]">
+              {concessionProofModal.type === "application/pdf" || String(concessionProofModal.url).startsWith("data:application/pdf") ? (
+                <iframe src={concessionProofModal.url} title="Concession Proof PDF" className="w-full h-[65vh] rounded-xl border border-zinc-200 bg-white" />
+              ) : (
+                <img src={concessionProofModal.url} alt="Concession Proof" className="max-w-full max-h-[65vh] rounded-xl shadow-md object-contain" />
+              )}
             </div>
           </div>
         </div>

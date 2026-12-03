@@ -1146,7 +1146,7 @@ export default function DepartmentExamFeeDueReport({
       Number(r.amountPaid || 0),
       Number(r.dueAmount || 0),
       r.dueAmount === 0 ? "PAID / CLEARED" : r.amountPaid > 0 ? "PARTIAL DUE" : "PENDING DUE",
-      r.paymentRecord?.orderId || "-",
+      String(r.paymentRecord?.orderId || "-").toUpperCase(),
       r.paymentRecord ? formatPaymentDateTime(r.paymentRecord) : "Unpaid",
     ]);
 
@@ -1284,7 +1284,7 @@ export default function DepartmentExamFeeDueReport({
         `INR ${Number(r.amountPaid || 0).toLocaleString("en-IN")}`,
         `INR ${Number(r.dueAmount || 0).toLocaleString("en-IN")}`,
         r.dueAmount === 0 ? "PAID" : r.amountPaid > 0 ? "PARTIAL" : "DUE",
-        r.paymentRecord?.orderId || "Pending",
+        String(r.paymentRecord?.orderId || "Pending").toUpperCase(),
       ]);
 
       autoTable(doc, {
@@ -1798,7 +1798,7 @@ export default function DepartmentExamFeeDueReport({
                           {r.paymentRecord || r.isPaid || r.dueAmount === 0 ? (
                             <div className="space-y-0.5">
                               <div className="flex items-center gap-1 text-[11px] font-mono text-slate-700">
-                                <span>{r.paymentRecord?.orderId || r.paymentRecord?.transactionId || (r.regNo ? `EXAM_${r.regNo}` : "VERIFIED_ESE")}</span>
+                                <span className="uppercase">{String(r.paymentRecord?.orderId || r.paymentRecord?.transactionId || (r.regNo ? `EXAM_${r.regNo}` : "VERIFIED_ESE")).toUpperCase()}</span>
                                 {(r.paymentRecord?.orderId || r.paymentRecord?.transactionId) && (
                                   <button
                                     onClick={() => handleCopy(r.paymentRecord.orderId || r.paymentRecord.transactionId)}

@@ -603,7 +603,7 @@ export default function EsePaidFeeReportModal({
       r.batch || "-",
       r.section || "A",
       getResolvedExamName(r.examName || r.examId || examFilter),
-      r.orderId || "-",
+      String(r.orderId || "-").toUpperCase(),
       r.receiptNo || `REC-ESE-${r.orderId || "REF"}`,
       formatPaymentDateTime(r),
       Number(r.feeAmount || 0),
@@ -727,7 +727,7 @@ export default function EsePaidFeeReportModal({
         String(r.studentName || "-").toUpperCase(),
         `${formatProgDisplay(r.programme || "UG")} - ${formatDepartmentDisplay(r.department || "General")}`,
         `Batch ${r.batch || "-"} (${r.section || "A"})`,
-        r.orderId || "-",
+        String(r.orderId || "-").toUpperCase(),
         formatPaymentDateTime(r),
         `INR ${Number(r.feeAmount || 0).toLocaleString("en-IN")}`,
       ]);
@@ -1122,7 +1122,7 @@ export default function EsePaidFeeReportModal({
                         {/* Order ID */}
                         <td className="py-3 px-4">
                           <div className="flex items-center gap-1.5 font-mono text-[11px] text-slate-700">
-                            <span>{r.orderId || "-"}</span>
+                            <span className="uppercase">{String(r.orderId || "-").toUpperCase()}</span>
                             {r.orderId && (
                               <button
                                 onClick={() => handleCopy(r.orderId)}

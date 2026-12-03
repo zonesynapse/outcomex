@@ -206,6 +206,7 @@ const normalizeEnquiry = (enquiryId, data = {}) => ({
   studentCategory: asString(data.studentCategory),
   year: asString(data.year),
   academicYear: asString(data.academicYear),
+  admissionAcademicYear: asString(data.admissionAcademicYear),
   seatCategory: asString(data.seatCategory),
   scholarshipDetails: asString(data.scholarshipDetails),
   maritalStatus: asString(data.maritalStatus),
@@ -525,7 +526,17 @@ export async function syncEnquiryToApprovedAdmissions(enquiryData) {
         programme: progKey,
         batch
       },
-      _joiningAY: { ...joiningAY, [regNo]: enquiryData.academicYear || batch },
+      _joiningAY: (() => {
+        let resolvedAY = enquiryData.academicYear || "";
+        if (!resolvedAY || (resolvedAY.includes("-") && Math.abs(parseInt(resolvedAY.split("-")[1], 10) - parseInt(resolvedAY.split("-")[0], 10)) > 1)) {
+          const startYearMatch = String(batch || resolvedAY).match(/\b(19\d{2}|20\d{2})\b/);
+          if (startYearMatch) {
+            const startYr = parseInt(startYearMatch[1], 10);
+            resolvedAY = `${startYr}-${startYr + 1}`;
+          }
+        }
+        return { ...joiningAY, [regNo]: resolvedAY || "" };
+      })(),
       _joiningDate: { ...joiningDate, [regNo]: joinDateStr }
     }, { merge: true });
 

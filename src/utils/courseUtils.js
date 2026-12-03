@@ -20,9 +20,14 @@ export async function fetchAllCourseNamesMap(forceRefresh = false) {
         const cCode = String(item.code || item.subjectCode || item.courseCode || item.subject_code || item.id || '').trim();
         const cName = String(item.name || item.subjectName || item.courseName || item.subject_name || item.title || item.courseTitle || '').trim();
         if (cCode && cName) {
-            // Save generic un-scoped fallback ONLY IF not set yet (so earlier docs aren't overwritten)
-            if (!map[cCode]) map[cCode] = cName;
-            if (!map[cCode.toUpperCase()]) map[cCode.toUpperCase()] = cName;
+            const cCodeNoSpace = cCode.replace(/\s+/g, '');
+            const codeKeys = cCodeNoSpace && cCodeNoSpace !== cCode ? [cCode, cCodeNoSpace] : [cCode];
+
+            codeKeys.forEach(ck => {
+                // Save generic un-scoped fallback ONLY IF not set yet (so earlier docs aren't overwritten)
+                if (!map[ck]) map[ck] = cName;
+                if (!map[ck.toUpperCase()]) map[ck.toUpperCase()] = cName;
+            });
 
             // Legacy alias: old codes replaced via CourseBank "Replace Code" still resolve to this course
             const legacyCodes = Array.isArray(item.legacy_codes) ? item.legacy_codes : [];
@@ -33,20 +38,23 @@ export async function fetchAllCourseNamesMap(forceRefresh = false) {
 
             if (dK) {
                 const cleanD = sanitizeKey(dK);
-                map[`${cleanD}_${cCode}`] = cName;
-                map[`${cleanD}_${cCode.toUpperCase()}`] = cName;
-
                 const deptNoProg = cleanD.replace(/^(B_E|B_Tech|M_E|M_Tech|B_Sc|M_Sc|B_C_A|M_C_A|B_B_A|M_B_A|B_Com|M_Com|B_A|M_A|UG|PG)_/i, '');
-                if (deptNoProg) {
-                    map[`${deptNoProg}_${cCode}`] = cName;
-                    map[`${deptNoProg}_${cCode.toUpperCase()}`] = cName;
-                }
+                codeKeys.forEach(ck => {
+                    map[`${cleanD}_${ck}`] = cName;
+                    map[`${cleanD}_${ck.toUpperCase()}`] = cName;
+                    if (deptNoProg) {
+                        map[`${deptNoProg}_${ck}`] = cName;
+                        map[`${deptNoProg}_${ck.toUpperCase()}`] = cName;
+                    }
+                });
             }
             if (pK && dK) {
                 const cleanP = sanitizeKey(pK);
                 const cleanD = sanitizeKey(dK);
-                map[`${cleanP}_${cleanD}_${cCode}`] = cName;
-                map[`${cleanP}_${cleanD}_${cCode.toUpperCase()}`] = cName;
+                codeKeys.forEach(ck => {
+                    map[`${cleanP}_${cleanD}_${ck}`] = cName;
+                    map[`${cleanP}_${cleanD}_${ck.toUpperCase()}`] = cName;
+                });
             }
         }
     };

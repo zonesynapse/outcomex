@@ -5,7 +5,10 @@ import Layout from "../components/Layout";
 import StatusBadge from "../components/StatusBadge";
 import DashboardCards from "../components/DashboardCards";
 import AddEnquiryModal from "../components/AddEnquiryModal";
-import { getEnquiryById, updateEnquiry, getEnquiriesPaginated, getEnquiriesCount, getEnquiriesStats, getAllEnquiries } from "../services/enquiryService";
+import { getEnquiryById, updateEnquiry, getAllEnquiries } from "../services/enquiryService";
+import { useAdmissionAcademicYear } from "../hooks/useAdmissionAcademicYear";
+import AdmissionAcademicYearBar from "../components/AdmissionAcademicYearBar";
+import { resolveRecordAcademicYear } from "../services/admissionYearService";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { useDepartments } from "../hooks/useDepartments";
@@ -32,6 +35,7 @@ const formatCurrencyLikeNumber = (value) => {
 };
 
 export default function AdmissionConfirmation() {
+  const { academicYears, yearRanges, selectedAcademicYear, setSelectedAcademicYear } = useAdmissionAcademicYear();
   const { enquiryId } = useParams();
   const navigate = useNavigate();
   const [enquiry, setEnquiry] = useState(null);
@@ -42,18 +46,13 @@ export default function AdmissionConfirmation() {
   const [showReject, setShowReject] = useState(false);
   const [selectedDept, setSelectedDept] = useState("");
   const [toast, setToast] = useState({ show: false, message: "", type: "success" });
-  const [applications, setApplications] = useState([]);
+  const [allEnquiries, setAllEnquiries] = useState([]);
   const [appsLoading, setAppsLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState("");
   const [programmeFilter, setProgrammeFilter] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("");
   const [editModal, setEditModal] = useState({ open: false, enquiry: null, saving: false });
-  const [pageCursors, setPageCursors] = useState([]);
   const [currentPage, setCurrentPage] = useState(1);
-  const [hasMore, setHasMore] = useState(false);
-  const [totalCount, setTotalCount] = useState(0);
-  const [stats, setStats] = useState({ total: 0, today: 0, new: 0, application: 0, admission: 0, approved: 0 });
-  const [searchResults, setSearchResults] = useState(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [statusFilter, setStatusFilter] = useState("");
   const { departments: allDeptMap } = useDepartments();
@@ -65,40 +64,6 @@ export default function AdmissionConfirmation() {
   const [feeCategoryOptions, setFeeCategoryOptions] = useState([]);
   const [selectedFeeCategories, setSelectedFeeCategories] = useState([]);
   const [reportGenerating, setReportGenerating] = useState(false);
-
-  const loadPage = async (page, cursor) => {
-    setAppsLoading(true);
-    try {
-      // Fetch without status filter first (uses only the createdAt index),
-      // then filter client-side to avoid requiring a composite index.
-      const result = await getEnquiriesPaginated({
-        pageSize: PAGE_SIZE,
-        startAfterDoc: cursor
-      });
-      const filtered = result.items.filter(
-        (e) => e.status === "Application" || e.status === "Admission" || e.status === "Rejected" || e.status === "Approved"
-      );
-      setApplications(filtered);
-      setHasMore(result.hasMore);
-      setPageCursors((prev) => {
-        const next = [...prev];
-        next[page - 1] = result.lastDoc;
-        return next;
-      });
-    } catch (err) {
-      console.error("Failed to load applications:", err);
-      showToast("Failed to load applications", "error");
-    } finally {
-      setAppsLoading(false);
-    }
-  };
-
-  const goToPage = (page) => {
-    if (page < 1) return;
-    const cursor = page > 1 ? pageCursors[page - 2] : null;
-    setCurrentPage(page);
-    loadPage(page, cursor);
-  };
 
   useEffect(() => {
     if (!enquiryId) return;
@@ -114,34 +79,65 @@ export default function AdmissionConfirmation() {
 
   useEffect(() => {
     if (enquiryId) return;
-    goToPage(currentPage);
-    getEnquiriesCount().then((count) => setTotalCount(count)).catch(() => {});
-    getEnquiriesStats().then(setStats).catch(() => {});
+    let active = true;
+    setAppsLoading(true);
+    getAllEnquiries()
+      .then((all) => {
+        if (active) setAllEnquiries(all || []);
+      })
+      .catch((err) => {
+        console.error("Failed to load applications:", err);
+        showToast("Failed to load applications", "error");
+      })
+      .finally(() => {
+        if (active) setAppsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [enquiryId, refreshTrigger]);
 
   useEffect(() => {
-    if (!searchTerm.trim()) {
-      setSearchResults(null);
-      return;
-    }
-    const timer = setTimeout(async () => {
-      try {
-        const all = await getAllEnquiries();
-        const q = searchTerm.trim().toLowerCase();
-        const filtered = all.filter((e) =>
-          e.status === "Application" || e.status === "Admission" || e.status === "Rejected"
-        ).filter((app) =>
-          [app.enquiryId, app.applicationNo, app.studentName, app.firstName, app.lastName, app.mobile]
-            .filter(Boolean)
-            .some((field) => String(field).toLowerCase().includes(q))
-        );
-        setSearchResults(filtered);
-      } catch (err) {
-        console.error("Search failed:", err);
-      }
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [searchTerm, refreshTrigger]);
+    setCurrentPage(1);
+  }, [selectedAcademicYear, searchTerm, programmeFilter, departmentFilter, statusFilter]);
+
+  const yearScopedEnquiries = useMemo(() => {
+    return allEnquiries.filter(
+      (e) => resolveRecordAcademicYear(e, yearRanges) === selectedAcademicYear
+    );
+  }, [allEnquiries, yearRanges, selectedAcademicYear]);
+
+  const stats = useMemo(() => {
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayMs = todayStart.getTime();
+    let today = 0;
+    let newCount = 0;
+    let application = 0;
+    let admission = 0;
+    let approved = 0;
+    yearScopedEnquiries.forEach((e) => {
+      if (Number(e.createdAt || 0) >= todayMs) today += 1;
+      if (e.status === "Enquiry") newCount += 1;
+      else if (e.status === "Application") application += 1;
+      else if (e.status === "Admission") admission += 1;
+      else if (e.status === "Approved") approved += 1;
+    });
+    return {
+      total: yearScopedEnquiries.length,
+      today,
+      new: newCount,
+      application,
+      admission,
+      approved,
+    };
+  }, [yearScopedEnquiries]);
+
+  const applicationItems = useMemo(() => {
+    return yearScopedEnquiries.filter(
+      (e) => e.status === "Application" || e.status === "Admission" || e.status === "Rejected" || e.status === "Approved"
+    );
+  }, [yearScopedEnquiries]);
 
   const programmeOptions = useMemo(() => {
     return Object.keys(allDeptMap || {}).sort();
@@ -157,21 +153,35 @@ export default function AdmissionConfirmation() {
     return fromConfig.sort((left, right) => left.localeCompare(right));
   }, [allDeptMap, programmeFilter]);
 
-  const applicationItems = useMemo(() => searchResults !== null ? searchResults : applications, [applications, searchResults]);
-
   const filteredApplications = useMemo(() => {
-    const source = searchResults !== null ? searchResults : applications;
     const progDeptList = programmeFilter ? (allDeptMap?.[programmeFilter] || []) : [];
-    return source.filter((app) => {
+    const q = searchTerm.trim().toLowerCase();
+    return applicationItems.filter((app) => {
+      const matchesSearch =
+        !q ||
+        [app.enquiryId, app.applicationNo, app.studentName, app.firstName, app.lastName, app.mobile]
+          .filter(Boolean)
+          .some((field) => String(field).toLowerCase().includes(q));
       const matchesProgramme = !programmeFilter ||
         progDeptList.includes(app.department) ||
         progDeptList.includes(app.department2) ||
         progDeptList.includes(app.department3);
       const matchesDepartment = !departmentFilter || [app.department, app.department2, app.department3].includes(departmentFilter);
       const matchesStatus = !statusFilter || app.status === statusFilter;
-      return matchesProgramme && matchesDepartment && matchesStatus;
+      return matchesSearch && matchesProgramme && matchesDepartment && matchesStatus;
     });
-  }, [applications, searchResults, programmeFilter, departmentFilter, statusFilter, allDeptMap]);
+  }, [applicationItems, searchTerm, programmeFilter, departmentFilter, statusFilter, allDeptMap]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredApplications.length / PAGE_SIZE));
+  const paginatedApplications = useMemo(() => {
+    const start = (currentPage - 1) * PAGE_SIZE;
+    return filteredApplications.slice(start, start + PAGE_SIZE);
+  }, [filteredApplications, currentPage]);
+  const hasMore = currentPage < totalPages;
+  const goToPage = (page) => {
+    if (page < 1 || page > totalPages) return;
+    setCurrentPage(page);
+  };
 
   // stats now come from getEnquiriesStats (aggregation queries on the entire dataset)
 
@@ -277,7 +287,17 @@ export default function AdmissionConfirmation() {
         [regNo]: name,
         _order: order,
         _meta: { ...(existingData._meta || {}), department: data.department, programme: progKey, batch: data.batch },
-        _joiningAY: { ...joiningAY, [regNo]: data.academicYear || "" },
+        _joiningAY: (() => {
+          let resolvedAY = data.academicYear || "";
+          if (!resolvedAY || (resolvedAY.includes("-") && Math.abs(parseInt(resolvedAY.split("-")[1], 10) - parseInt(resolvedAY.split("-")[0], 10)) > 1)) {
+            const startYearMatch = String(data.batch || resolvedAY).match(/\b(19\d{2}|20\d{2})\b/);
+            if (startYearMatch) {
+              const startYr = parseInt(startYearMatch[1], 10);
+              resolvedAY = `${startYr}-${startYr + 1}`;
+            }
+          }
+          return { ...joiningAY, [regNo]: resolvedAY || "" };
+        })(),
         _joiningDate: { ...joiningDate, [regNo]: joinDateStr }
       });
     } catch (err) {
@@ -347,7 +367,7 @@ export default function AdmissionConfirmation() {
     setPaymentReportModalOpen(true);
     setReportGenerating(true);
     try {
-      const all = await getAllEnquiries();
+      const all = yearScopedEnquiries;
       const cats = new Set();
       all.forEach((e) => {
         if (!Array.isArray(e.payments)) return;
@@ -395,7 +415,7 @@ export default function AdmissionConfirmation() {
     }
     setReportGenerating(true);
     try {
-      const allEnquiries = await getAllEnquiries();
+      const allEnquiries = yearScopedEnquiries;
       const rows = [];
       const dateFrom = reportDateFrom ? new Date(reportDateFrom + "T00:00:00") : null;
       const dateTo = reportDateTo ? new Date(reportDateTo + "T23:59:59") : null;
@@ -494,7 +514,7 @@ export default function AdmissionConfirmation() {
   const generateAdmittedListPdf = async () => {
     setReportGenerating(true);
     try {
-      const allEnquiries = await getAllEnquiries();
+      const allEnquiries = yearScopedEnquiries;
       let list = allEnquiries.filter((a) => a.status === "Approved");
       if (programmeFilter) {
         const progOfDept = (dept) => {
@@ -776,6 +796,15 @@ export default function AdmissionConfirmation() {
       <Layout title="Admission Confirmation">
         <div className="mx-auto max-w-[1600px] px-4 pb-10 pt-6 md:px-6">
 
+          <AdmissionAcademicYearBar
+            academicYears={academicYears}
+            yearRanges={yearRanges}
+            selectedYear={selectedAcademicYear}
+            onSelectYear={setSelectedAcademicYear}
+            allowCreate={false}
+            className="mb-6"
+          />
+
           <div className="mb-6">
             <DashboardCards loading={appsLoading} stats={stats} onCardClick={handleCardClick} cards={[
               { key: "total", label: "Total Enquiries", icon: Users, accent: "#120c7a" },
@@ -957,7 +986,7 @@ export default function AdmissionConfirmation() {
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredApplications.map((app) => (
+                    {paginatedApplications.map((app) => (
                       <tr key={app.enquiryId} onClick={() => openViewModal(app)} className="border-b border-zinc-100 transition-colors hover:bg-zinc-50/80 cursor-pointer">
                         <td className="px-4 py-4 text-sm font-semibold text-[#120c7a]">
                           {app.applicationNo || app.enquiryId}
@@ -1045,10 +1074,10 @@ export default function AdmissionConfirmation() {
             </div>
           )}
 
-          {applicationItems.length > 0 && searchResults === null && (
+          {filteredApplications.length > 0 && (
             <div className="mt-4 flex items-center justify-between">
               <span className="text-sm text-zinc-500">
-                Page {currentPage} of {Math.max(1, Math.ceil(totalCount / PAGE_SIZE))} ({totalCount} total)
+                Page {currentPage} of {totalPages} ({filteredApplications.length} total)
               </span>
               <div className="flex items-center gap-2">
                 <button

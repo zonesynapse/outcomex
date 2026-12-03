@@ -31,6 +31,18 @@ const sanitizeKey = (key) => {
   return String(key).replace(/[.#$[\]]/g, '_');
 };
 
+const getQpSubjectCode = (qp) => {
+  if (!qp) return '';
+  const raw = qp.subject;
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object' && obj.code) return String(obj.code).trim();
+    } catch {}
+  }
+  return String(raw || '').trim();
+};
+
 const parseSubjectCodeKey = (val) => {
   if (!val) return '';
   if (typeof val === 'object') {
@@ -41,7 +53,9 @@ const parseSubjectCodeKey = (val) => {
   if (str.includes(' - ')) {
     str = str.split(' - ')[0].trim();
   }
-  return str.split(/\s+/)[0].trim().toUpperCase();
+  str = str.split(' — ')[0].split(':')[0].trim().toUpperCase();
+  const spaced = str.match(/^([A-Z]{2,}\s+\d+[A-Z0-9]*)/);
+  return (spaced ? spaced[1] : str.split(/\s+/)[0]).trim();
 };
 
 const yearStartOf = (s) => String(s || '').match(/(19|20)\d{2}/)?.[0] || '';
@@ -664,6 +678,7 @@ export default function CoPoMapping() {
       // Fallback: check `marks` collection for any exams not already present (especially indirect survey)
       try {
         const mSnap = await getDocs(collection(db, 'marks'));
+        const groups = {};
         mSnap.forEach(d => {
           const docMeta = extractMarksDocMeta(d);
           if (!matchesMarksSelection(docMeta, { programme, department, batch, academicYear, semester, subject, section })) return;
@@ -673,12 +688,149 @@ export default function CoPoMapping() {
           const normLabel = String(label).toLowerCase().replace(/[^a-z0-9]/g, '');
           if (seenExamKeys.has(normLabel)) return;
 
-          const isIndirect = docMeta.isIndirectAssessment || /indirect|survey|exit|ces/i.test(String(label));
-          const isUni = docMeta.isUniversity || /university|ese|end\s*sem/i.test(String(label));
+          const rawExam = docMeta.exam || '';
+          const rawName = docMeta.examName || '';
+          const g = groups[label] || (groups[label] = { students: {}, weightage: null, meta: data._meta || {}, examRaw: rawExam, nameRaw: rawName, id: d.id });
+
+          Object.entries(students).forEach(([reg, s]) => {
+            if (reg.startsWith('_') || !s) return;
+            g.students[reg] = s;
+          });
+
+          const w = data.qpaper_meta?.co_weightage;
+          if (w && typeof w === 'object' && !g.weightage) {
+            const clean = {};
+            Object.entries(w).forEach(([k, v]) => { if (/^CO\d+/i.test(k) && Number(v) > 0) clean[k.trim().toUpperCase()] = Number(v); });
+            if (Object.keys(clean).length) g.weightage = clean;
+          }
+        });
+
+        // Fast QP lookup: target specific document first, then fallback to collection if needed
+        const targetCode = parseSubjectCodeKey(subject);
+        const batchYear = yearStartOf(batch);
+        let qpList = [];
+        const targetedQpDocIds = [];
+        if (department && academicYear && targetCode) {
+          const cleanDept = sanitizeKey(department);
+          if (section) targetedQpDocIds.push(`${cleanDept}_${academicYear}_${targetCode}_${sanitizeKey(section)}`);
+          targetedQpDocIds.push(`${cleanDept}_${academicYear}_${targetCode}`);
+        }
+
+        for (const qpDocId of targetedQpDocIds) {
+          try {
+            const qDoc = await getDoc(doc(db, 'generated_qps', qpDocId));
+            if (qDoc.exists()) {
+              const dd = qDoc.data() || {};
+              const isFlat = dd.subject || dd.subject_code || dd.parts || dd.assignment_config || dd.qpaper_name;
+              if (isFlat) { qpList.push({ ...dd, _fieldId: qDoc.id }); }
+              else {
+                Object.entries(dd).forEach(([fk, summary]) => {
+                  if (summary && typeof summary === 'object' && (summary.subject || summary.batch)) {
+                    qpList.push({ ...summary, _fieldId: fk, _parentId: qDoc.id });
+                  }
+                });
+              }
+            }
+          } catch (_) {}
+        }
+
+        if (qpList.length === 0) {
+          try {
+            const qpSnap = await getDocs(collection(db, 'generated_qps'));
+            qpSnap.forEach(docSnap => {
+              const dd = docSnap.data() || {};
+              const isFlat = dd.subject || dd.subject_code || dd.parts || dd.assignment_config || dd.qpaper_name;
+              if (isFlat) { qpList.push({ ...dd, _fieldId: docSnap.id }); return; }
+              Object.entries(dd).forEach(([fk, summary]) => {
+                if (summary && typeof summary === 'object' && (summary.subject || summary.batch)) {
+                  qpList.push({ ...summary, _fieldId: fk, _parentId: docSnap.id });
+                }
+              });
+            });
+          } catch (_) {}
+        }
+
+        const codeOfQp = (qp) => parseSubjectCodeKey(getQpSubjectCode(qp) || qp.course || qp.subject_code || qp.courseCode);
+        const normExamKey = (s) => String(s || '').toLowerCase().replace(/\(.*?\)/g, '').replace(/[^a-z0-9]/g, '').replace(/set[0-9a-z]+$/, '');
+        const deriveCoMaxFromQp = (qp) => {
+          const derived = {};
+          const bump = (co, marks) => {
+            const c = String(co || '').trim().toUpperCase();
+            if (/^CO\d+/i.test(c) && marks > 0) derived[c] = (derived[c] || 0) + marks;
+          };
+          (Array.isArray(qp.parts) ? qp.parts : []).forEach(part => {
+            if (!part || typeof part !== 'object') return;
+            const marks = Number(part.marks_per_question || 0);
+            if (!(marks > 0)) return;
+            const qGroups = {};
+            (Array.isArray(part.questions) ? part.questions : []).forEach(q => {
+              if (!q || typeof q !== 'object') return;
+              const base = String(q.qno ?? '').replace(/\(?[ab]\)?$/i, '').trim();
+              if (!qGroups[base]) qGroups[base] = new Set();
+              String(q.co || q.CO || '').split(',').forEach(c => { if (c.trim()) qGroups[base].add(c.trim().toUpperCase()); });
+            });
+            Object.values(qGroups).forEach(set => set.forEach(co => bump(co, marks)));
+          });
+          (Array.isArray(qp.assignment_config) ? qp.assignment_config : []).forEach(q => {
+            if (!q || typeof q !== 'object') return;
+            (Array.isArray(q.mappings) ? q.mappings : []).forEach(m => bump(m?.co, parseInt(m?.marks, 10) || 0));
+          });
+          return derived;
+        };
+
+        Object.entries(groups).forEach(([display, g]) => {
+          const normLabel = String(display).toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (seenExamKeys.has(normLabel)) return;
+
+          let coMax = {};
+          if (targetCode) {
+            const dispKey = normExamKey(display);
+            const examRawNorm = String(g.examRaw || '').trim();
+            const nameRawNorm = String(g.nameRaw || '').trim();
+            const rawNameKey = normExamKey(g.nameRaw);
+            let bestQp = null, bestSum = -1;
+            qpList.forEach(qp => {
+              if (codeOfQp(qp) !== targetCode) return;
+              if (qp.batch && batchYear && yearStartOf(qp.batch) && yearStartOf(qp.batch) !== batchYear) return;
+              const ids = [qp._fieldId, qp.id, qp.qpaper_name, qp.qpaperName].filter(Boolean).map(String);
+              const names = [qp.exam_name, qp.examName, qp.exam, qp.qpaper_name, qp.qpaperName].filter(Boolean).map((v) => normExamKey(v));
+              const hit = ids.some((v) => v === examRawNorm || v === nameRawNorm) ||
+                (dispKey && names.some((v) => v === dispKey)) ||
+                (rawNameKey && names.some((v) => v === rawNameKey));
+              if (!hit) return;
+              const d = deriveCoMaxFromQp(qp);
+              const sum = Object.values(d).reduce((a, b) => a + b, 0);
+              if (sum > bestSum) { bestSum = sum; bestQp = qp; }
+            });
+            if (bestQp && bestSum > 0) coMax = deriveCoMaxFromQp(bestQp);
+          }
+          if (Object.keys(coMax).length === 0) coMax = g.weightage || {};
+          if (Object.keys(coMax).length === 0) {
+            coMax = {};
+            Object.keys(g.students).forEach(reg => {
+              const s = g.students[reg] || {};
+              Object.keys(s).forEach(k => {
+                if (/^CO\d+/i.test(k)) {
+                  const v = Number(s[k]);
+                  if (!isNaN(v)) coMax[k.trim().toUpperCase()] = Math.max(coMax[k.trim().toUpperCase()] || 0, v);
+                }
+              });
+            });
+          }
+          ['CO1', 'CO2', 'CO3', 'CO4', 'CO5'].forEach(co => { if (!(co in coMax)) coMax[co] = 0; });
+
+          const m = g.meta || {};
+          const isUni = !!(m.is_university || m.isUniversity || /university|ese|end\s*sem/i.test(String(display)));
+          const isInd = !!(m.is_indirect || m.isIndirectAssessment || /indirect|survey/i.test(String(display)));
+
+          if (isInd) {
+            ['CO1', 'CO2', 'CO3', 'CO4', 'CO5'].forEach(co => { coMax[co] = 3; });
+          } else if (isUni) {
+            ['CO1', 'CO2', 'CO3', 'CO4', 'CO5'].forEach(co => { if (!coMax[co] || coMax[co] <= 1) coMax[co] = 100; });
+          }
 
           const studentCoMarks = {};
-          Object.entries(students).forEach(([reg, sData]) => {
-            if (reg.startsWith('_') || !sData) return;
+          Object.entries(g.students).forEach(([reg, sData]) => {
             const entry = { name: sData.name || '' };
             Object.keys(sData).forEach(k => {
               if (/^CO\d+/i.test(k)) {
@@ -689,22 +841,17 @@ export default function CoPoMapping() {
             studentCoMarks[reg] = entry;
           });
 
-          const coMax = {};
-          ['CO1', 'CO2', 'CO3', 'CO4', 'CO5'].forEach(co => {
-            coMax[co] = isIndirect ? 3 : (data.co_max_marks?.[co] || 100);
-          });
-
           seenExamKeys.add(normLabel);
           children.push({
-            key: d.id,
-            data: {
-              _meta: { ...data._meta, exam: label, exam_name: label, is_indirect: isIndirect, is_university: isUni },
-              students: studentCoMarks,
-              co_max_marks: data.co_max_marks || coMax
-            },
+            key: g.id,
+            label: display,
             isUniversity: isUni,
-            isIndirect,
-            label
+            isIndirect: isInd,
+            data: {
+              _meta: { ...m, exam: display, exam_name: display, is_indirect: isInd, is_university: isUni },
+              students: studentCoMarks,
+              co_max_marks: coMax
+            }
           });
         });
       } catch (err) {
@@ -745,11 +892,15 @@ export default function CoPoMapping() {
 
       if (internalChildren.length > 0) {
         internalChildren.forEach(child => {
+          const childCoMax = child.data.co_max_marks || {};
           Object.entries(child.data.students || {}).forEach(([reg, sdata]) => {
             if (!totalInternal[reg]) totalInternal[reg] = { name: sdata.name || '' };
             Object.entries(sdata).forEach(([k, v]) => {
               if (/^CO\d+/i.test(k) && typeof v === 'number') {
-                totalInternal[reg][k.toUpperCase()] = (totalInternal[reg][k.toUpperCase()] || 0) + v;
+                const cKey = k.toUpperCase();
+                const cMax = Number(childCoMax[k] || childCoMax[cKey] || 0);
+                const clampedV = (cMax > 0 && v > cMax) ? cMax : v;
+                totalInternal[reg][cKey] = (totalInternal[reg][cKey] || 0) + clampedV;
               }
             });
           });

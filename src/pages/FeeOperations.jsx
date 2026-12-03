@@ -8,7 +8,8 @@ import {
   ChevronDown, ChevronRight, FileText, Wallet, Percent, BadgeCheck,
   CalendarDays, Banknote, QrCode, ShieldCheck, Filter, Copy,
   Tags, Pencil, Layers, Save, Bus, BarChart3, ExternalLink,
-  Upload, FileSpreadsheet, Check, RefreshCw, HelpCircle, FileUp, Landmark, Clock, UploadCloud
+  Upload, FileSpreadsheet, Check, RefreshCw, HelpCircle, FileUp, Landmark, Clock, UploadCloud,
+  Eye, Paperclip
 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useDepartments } from "../hooks/useDepartments";
@@ -20,7 +21,7 @@ import OfficialFeeReceiptModal from "../components/OfficialFeeReceiptModal";
 
 const normAlpha = (str) => String(str || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 import { getCanonicalDept } from "./FeeDashboard";
-import { 
+import {
   computePaidByConfig,
   isBatchMatch,
   isProgMatch,
@@ -37,15 +38,77 @@ import {
   aggregateConcessionsByStudent,
   aggregateOpeningDuesByStudent,
   getActiveSemesterConfigs,
-  normalizeStandardReceiptNo
+  normalizeStandardReceiptNo,
+  isAcademicYearMatch,
+  isConcessionApplicableToYear
 } from "../utils/feeAllocation";
 import Layout from "../components/Layout";
 import DirectScholarshipSettlementModal from "../components/DirectScholarshipSettlementModal";
-import { getPaymentMode, getPaymentAcademicYear, getPaymentDateObj } from "./FeeDashboard";
+import { getPaymentMode, getPaymentAcademicYear, getPaymentAuditAcademicYear, getPaymentDateObj } from "./FeeDashboard";
 import * as XLSX from "xlsx";
 import ExcelJS from "exceljs";
 
 const STUDENT_CATEGORY_OPTIONS = ["Regular", "Lateral Entry", "Transfer", "Readmission"];
+
+export const CONCESSION_TYPES = [
+  "Merit",
+  "First Graduate (FG)",
+  "Post Matric Scholarship (PMSS)",
+  "Government Scholarship",
+  "Management Concession",
+  "Sports",
+  "Staff",
+  "Sibling",
+  "SC/ST",
+  "OBC",
+  "EWS",
+  "Income Based",
+  "Alumni",
+  "Special Waiver",
+  "Other"
+];
+
+const INITIAL_CONCESSION_FORM = {
+  studentId: "",
+  studentName: "",
+  regNo: "",
+  examNumber: "",
+  applicationNo: "",
+  batch: "",
+  department: "",
+  programme: "",
+  quota: "",
+  category: "",
+  transportStage: "",
+  type: "Merit",
+  amount: "",
+  percentage: "",
+  academicYears: [],
+  academicYear: "ALL",
+  feeHeads: [],
+  feeHead: "",
+  remarks: "",
+  documentUrl: "",
+  documentName: "",
+  documentSize: 0,
+  documentType: "",
+  status: "pending"
+};
+
+export const getBatchAcademicYears = (batchStr) => {
+  if (!batchStr) return [];
+  const m = String(batchStr).match(/(\d{4})\s*[-_]\s*(\d{2,4})/);
+  if (!m) return [];
+  const startYear = parseInt(m[1], 10);
+  let endYear = parseInt(m[2], 10);
+  if (endYear < 100) endYear = 2000 + endYear;
+  const duration = Math.max(1, Math.min(6, endYear - startYear));
+  const years = [];
+  for (let i = 0; i < duration; i++) {
+    years.push(`${startYear + i}-${startYear + i + 1}`);
+  }
+  return years;
+};
 
 export const COE_FEE_HEADS = [
   "ESE registration Fee",
@@ -362,7 +425,7 @@ export default function FeeOperations() {
 
   useEffect(() => {
     const qTab = new URLSearchParams(location.search).get("tab");
-    if (qTab && ["structure", "collect", "receipts", "concessions", "reports", "transport"].includes(qTab)) {
+    if (qTab && ["structure", "collect", "receipts", "concessions", "reports", "transport", "calendar"].includes(qTab)) {
       setTab(qTab);
     }
   }, [location.search]);
@@ -377,6 +440,14 @@ export default function FeeOperations() {
   const [concessions, setConcessions] = useState([]);
   const [students, setStudents] = useState([]);
   const [semesterConfigs, setSemesterConfigs] = useState([]);
+  const [feeAuditRanges, setFeeAuditRanges] = useState([]);
+  const [showFeeRangeModal, setShowFeeRangeModal] = useState(false);
+  const [editFeeRangeId, setEditFeeRangeId] = useState(null);
+  const [feeRangeForm, setFeeRangeForm] = useState({
+    startDate: "",
+    endDate: "",
+    academicYear: "",
+  });
   const [feeConfigs, setFeeConfigs] = useState([]);
   const [feeHeads, setFeeHeads] = useState([]);
   const [seatConfigs, setSeatConfigs] = useState({});
@@ -635,8 +706,38 @@ export default function FeeOperations() {
 
   // Concession state
   const [showConcessionModal, setShowConcessionModal] = useState(false);
-  const [concessionForm, setConcessionForm] = useState({ studentId: "", studentName: "", examNumber: "", type: "Merit", amount: "", percentage: "", validTill: "", status: "pending", remarks: "" });
+  const [concessionForm, setConcessionForm] = useState(INITIAL_CONCESSION_FORM);
+  const [editConcessionId, setEditConcessionId] = useState(null);
+  const [concessionSearchQuery, setConcessionSearchQuery] = useState("");
+  const [viewProofModal, setViewProofModal] = useState({ open: false, url: "", name: "", type: "" });
   const [saving, setSaving] = useState(false);
+
+  const filteredConcessionStudents = useMemo(() => {
+    if (!concessionSearchQuery.trim()) return [];
+    const q = concessionSearchQuery.toLowerCase().trim();
+    return students.filter(s => {
+      const reg = String(s.regNo || s.examNumber || s.rollNo || "").toLowerCase();
+      const app = String(s.applicationNo || s.enquiryId || s.admissionNo || "").toLowerCase();
+      const name = String(s.displayName || s.studentName || s.name || "").toLowerCase();
+      return reg.includes(q) || app.includes(q) || name.includes(q);
+    }).slice(0, 8);
+  }, [students, concessionSearchQuery]);
+
+  const concessionBatchAcademicYears = useMemo(() => {
+    const batch = concessionForm.batch;
+    if (!batch) return [];
+    const m = String(batch).match(/(\d{4})\s*[-_]\s*(\d{2,4})/);
+    if (!m) return [];
+    const startYear = parseInt(m[1], 10);
+    let endYear = parseInt(m[2], 10);
+    if (endYear < 100) endYear = 2000 + endYear;
+    const duration = Math.max(1, Math.min(6, endYear - startYear));
+    const years = [];
+    for (let i = 0; i < duration; i++) {
+      years.push(`${startYear + i}-${startYear + i + 1}`);
+    }
+    return years;
+  }, [concessionForm.batch]);
 
   // Transport state
   const [transportStages, setTransportStages] = useState([]);
@@ -646,6 +747,113 @@ export default function FeeOperations() {
 
   // Opening Dues / Arrears State (Previous Academic Year Dues)
   const [openingDues, setOpeningDues] = useState([]);
+
+  const concessionStudentFeeHeads = useMemo(() => {
+    if (!concessionForm.studentName) return [];
+    const prog = concessionForm.programme || "";
+    const dept = concessionForm.department || "";
+    const batch = concessionForm.batch || "";
+    const sDept = getCanonicalDept(dept);
+    const sQuota = concessionForm.quota || "";
+    const sCategory = concessionForm.category || "";
+
+    const matchedFees = feeConfigs.filter(f => {
+      const isProg = isProgMatch(f.programme, prog);
+      const isDept = !f.department || f.department.toLowerCase() === "all" || isDeptMatchRegistry(f.department, sDept);
+      const batchMatch = !f.batch || f.batch.toLowerCase() === "all" || isBatchMatch(f.batch, batch);
+      const isQuota = isQuotaApplicable(f.quota, sQuota);
+      const isCategory = isCategoryApplicable(f.studentCategory, sCategory);
+      return isProg && isDept && batchMatch && isQuota && isCategory;
+    });
+
+    const configMap = new Map();
+    matchedFees.forEach(c => {
+      const key = `${c.academicYear || ""}_${c.semester || ""}_${normHead(c.head)}`;
+      const existing = configMap.get(key);
+      if (!existing) {
+        configMap.set(key, c);
+      } else {
+        const existingMatchesExact = isQuotaMatchExact(existing.quota, sQuota);
+        const currentMatchesExact = isQuotaMatchExact(c.quota, sQuota);
+        if (currentMatchesExact && !existingMatchesExact) {
+          configMap.set(key, c);
+        } else if (!existingMatchesExact && (!existing.quota || existing.quota.trim().toLowerCase() === "all")) {
+          if (c.quota && c.quota.trim().toLowerCase() !== "all") {
+            configMap.set(key, c);
+          }
+        }
+      }
+    });
+
+    const resolvedFees = Array.from(configMap.values());
+
+    if (concessionForm.transportStage && transportStages.length) {
+      const stageMatch = transportStages.find(
+        t =>
+          String(t.stageNo).trim() === String(concessionForm.transportStage).trim() ||
+          String(t.stageName || t.name).toLowerCase().trim() === String(concessionForm.transportStage).toLowerCase().trim()
+      );
+      if (stageMatch && Number(stageMatch.fee || stageMatch.amount)) {
+        resolvedFees.push({
+          id: `transport_${stageMatch.id}`,
+          head: "Transport Fee",
+          academicYear: "—",
+          amount: Number(stageMatch.fee || stageMatch.amount),
+        });
+      }
+    }
+
+    const sReg = (concessionForm.regNo || concessionForm.examNumber || "").trim().toLowerCase();
+    const sId = (concessionForm.studentId || "").trim();
+    openingDues.forEach(od => {
+      const odReg = (od.regNo || "").trim().toLowerCase();
+      const matches = (sId && (od.studentId === sId || od.uid === sId)) || (sReg && odReg && odReg === sReg);
+      if (matches && Number(od.amount) > 0) {
+        resolvedFees.push({
+          id: od.id || `od_${od.regNo}_${od.head}`,
+          head: od.head,
+          academicYear: od.academicYear || "Previous AY",
+          amount: Number(od.amount) || 0,
+        });
+      }
+    });
+
+    const selectedYears = concessionForm.academicYears || [];
+    const yearFiltered = selectedYears.length > 0
+      ? resolvedFees.filter(f => !f.academicYear || f.academicYear === "—" || f.academicYear === "Previous AY" || selectedYears.some(y => isAcademicYearMatch(y, f.academicYear)))
+      : resolvedFees;
+
+    const headMap = new Map();
+    yearFiltered.forEach(f => {
+      const hName = String(f.head || "Other Fee").trim();
+      const hKey = normHead(hName);
+      if (!headMap.has(hKey)) {
+        headMap.set(hKey, { head: hName, totalAmount: 0, years: [] });
+      }
+      const entry = headMap.get(hKey);
+      entry.totalAmount += Number(f.amount || 0);
+      if (f.academicYear && f.academicYear !== "—" && !entry.years.includes(f.academicYear)) {
+        entry.years.push(f.academicYear);
+      }
+    });
+
+    return Array.from(headMap.values()).sort((a, b) => a.head.localeCompare(b.head));
+  }, [
+    concessionForm.studentName,
+    concessionForm.studentId,
+    concessionForm.regNo,
+    concessionForm.examNumber,
+    concessionForm.programme,
+    concessionForm.department,
+    concessionForm.batch,
+    concessionForm.quota,
+    concessionForm.category,
+    concessionForm.transportStage,
+    concessionForm.academicYears,
+    feeConfigs,
+    transportStages,
+    openingDues,
+  ]);
   const [showOpeningDuesModal, setShowOpeningDuesModal] = useState(false);
   const [showScholarshipSettlementModal, setShowScholarshipSettlementModal] = useState(false);
   const [openingDuesTab, setOpeningDuesTab] = useState("template"); // "template" | "upload" | "preview" | "view"
@@ -969,13 +1177,19 @@ export default function FeeOperations() {
     let candidateNo = `FEE${cleanAy}-${mmdd}-${String(seq).padStart(4, "0")}`;
 
     let attempts = 0;
-    while (attempts < 50) {
+    let bumped = false;
+    while (attempts < 100) {
       const collidesLocal = (receipts || []).some(r => r.receiptNo === candidateNo) ||
-                            (payments || []).some(p => p.receiptNo === candidateNo);
+        (payments || []).some(p => p.receiptNo === candidateNo);
       if (!collidesLocal) break;
       seq++;
+      bumped = true;
       candidateNo = `FEE${cleanAy}-${mmdd}-${String(seq).padStart(4, "0")}`;
       attempts++;
+    }
+
+    if (bumped) {
+      setDoc(counterRef, { lastSeq: seq, ay: cleanAy, date: mmdd, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
     }
 
     return candidateNo;
@@ -1011,35 +1225,35 @@ export default function FeeOperations() {
       const targetStudent = (selectedStudent && matchesStudentRecord(selectedStudent, paymentData))
         ? selectedStudent
         : (students || []).find(s =>
-            (paymentData.examNumber && (s.regNo === paymentData.examNumber || s.examNumber === paymentData.examNumber || s.rollNo === paymentData.examNumber)) ||
-            (paymentData.regNo && (s.regNo === paymentData.regNo || s.examNumber === paymentData.regNo)) ||
-            (paymentData.studentId && (s.id === paymentData.studentId || s.uid === paymentData.studentId)) ||
-            (paymentData.uid && (s.id === paymentData.uid || s.uid === paymentData.uid))
-          );
+          (paymentData.examNumber && (s.regNo === paymentData.examNumber || s.examNumber === paymentData.examNumber || s.rollNo === paymentData.examNumber)) ||
+          (paymentData.regNo && (s.regNo === paymentData.regNo || s.examNumber === paymentData.regNo)) ||
+          (paymentData.studentId && (s.id === paymentData.studentId || s.uid === paymentData.studentId)) ||
+          (paymentData.uid && (s.id === paymentData.uid || s.uid === paymentData.uid))
+        );
 
       const targetStudentName = (!isInvalidStudentName(targetStudent?.displayName) && targetStudent?.displayName) ||
-                                (!isInvalidStudentName(targetStudent?.studentName) && targetStudent?.studentName) ||
-                                (!isInvalidStudentName(paymentData.studentName) && paymentData.studentName) ||
-                                selectedStudent?.displayName ||
-                                "Student";
+        (!isInvalidStudentName(targetStudent?.studentName) && targetStudent?.studentName) ||
+        (!isInvalidStudentName(paymentData.studentName) && paymentData.studentName) ||
+        selectedStudent?.displayName ||
+        "Student";
 
       // If already exists, ensure clean name is synced
       if (!existingSnap.empty) {
         const existDoc = existingSnap.docs[0];
         const existData = existDoc.data();
         if (isInvalidStudentName(existData.studentName) && !isInvalidStudentName(targetStudentName)) {
-          await updateDoc(doc(db, "fee_receipts", existDoc.id), { studentName: targetStudentName }).catch(() => {});
+          await updateDoc(doc(db, "fee_receipts", existDoc.id), { studentName: targetStudentName }).catch(() => { });
         }
         if (targetOrderId && (!paymentData.receiptNo || isInvalidStudentName(paymentData.studentName))) {
           await updateDoc(doc(db, "fee_payments", targetOrderId), {
             receiptNo: existData.receiptNo || paymentData.receiptNo,
             studentName: targetStudentName
-          }).catch(() => {});
+          }).catch(() => { });
         }
         return { id: existDoc.id, ...existData, studentName: targetStudentName };
       }
 
-      const pDate = paymentData.paymentDate || Timestamp.now();
+      const pDate = paymentData.createdAt || paymentData.paymentDate || Timestamp.now();
       const receiptNo = paymentData.receiptNo || (await generateUniqueReceiptNo(paymentData.academicYear, pDate));
       const studentUid = paymentData.uid || paymentData.studentId || targetStudent?.id || "";
       const examNo = paymentData.examNumber || paymentData.regNo || targetStudent?.regNo || "";
@@ -1070,9 +1284,9 @@ export default function FeeOperations() {
         reprintCount: 0,
         items: (paymentData.allocations && Array.isArray(paymentData.allocations) && paymentData.allocations.length > 0)
           ? paymentData.allocations.map(a => ({
-              head: a.feeHead || a.head,
-              amount: a.allocatedAmount || a.amount
-            }))
+            head: a.feeHead || a.head,
+            amount: a.allocatedAmount || a.amount
+          }))
           : [{ head: paymentData.feeHead || "No Due Fee", amount: amt }]
       };
 
@@ -1084,7 +1298,7 @@ export default function FeeOperations() {
           receiptNo,
           studentName: targetStudentName,
           receiptDocId: newReceiptRef.id
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       return { id: newReceiptRef.id, ...receiptRecord };
@@ -1207,6 +1421,7 @@ export default function FeeOperations() {
         const data = d.data || {};
         const { batch, department, programme, section } = parseStudentDoc(d.id, data);
         const studentDataMap = data._student_data || {};
+        const regNosMap = data._regNos || {};
 
         Object.entries(data).forEach(([k, val]) => {
           if (k.startsWith("_") || k === "id") return;
@@ -1214,6 +1429,8 @@ export default function FeeOperations() {
           if (!reg) return;
           const regKey = reg.toUpperCase();
           const extra = studentDataMap[reg] || {};
+          const mappedRegNo = (regNosMap[reg] ? String(regNosMap[reg]).trim() : "") || extra.regNo || "";
+          const displayReg = mappedRegNo || reg;
 
           let sName = "";
           if (typeof val === "object" && val !== null) {
@@ -1234,9 +1451,10 @@ export default function FeeOperations() {
 
           studentMap.set(regKey, {
             id: reg,
-            regNo: reg,
-            examNumber: reg,
-            rollNo: reg,
+            admissionNo: reg,
+            regNo: displayReg,
+            examNumber: displayReg,
+            rollNo: displayReg,
             displayName: sName || existing?.displayName || reg,
             studentName: sName || existing?.studentName || reg,
             name: sName || existing?.name || reg,
@@ -1293,9 +1511,9 @@ export default function FeeOperations() {
       // 3. Attach login / auth info (email, uid) from users collection without duplicating student list
       rawUserDocs.forEach(u => {
         const reg = (u.regNo || u.examNumber || u.rollNo || "").trim();
-        if (reg) {
-          const regKey = reg.toUpperCase();
-          const existing = studentMap.get(regKey);
+        const adm = (u.admissionNo || "").trim();
+        if (reg || adm) {
+          const existing = (reg && studentMap.get(reg.toUpperCase())) || (adm && studentMap.get(adm.toUpperCase()));
           if (existing) {
             existing.uid = u.id || u.uid || existing.uid;
             existing.email = u.email || existing.email;
@@ -1420,6 +1638,7 @@ export default function FeeOperations() {
     const u6 = getSeatConfigurationsRealtime(data => setSeatConfigs(data || {}), () => { });
     const u7 = onSnapshot(collection(db, "transport_stages"), snap => setTransportStages(snap.docs.map(d => ({ id: d.id, ...d.data() }))), () => { });
     const u8 = onSnapshot(collection(db, "semester_config"), snap => setSemesterConfigs(snap.docs.map(d => ({ id: d.id, ...d.data() }))), () => { });
+    const uAudit = onSnapshot(collection(db, "fee_semester_config"), snap => setFeeAuditRanges(snap.docs.map(d => ({ id: d.id, ...d.data() }))), () => { });
     const uOD = onSnapshot(collection(db, "fee_opening_dues"), snap => {
       setOpeningDues(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     }, err => console.warn("fee_opening_dues listener error:", err));
@@ -1468,7 +1687,7 @@ export default function FeeOperations() {
       }
     }).catch(() => { });
     return () => {
-      u1(); u2(); u3(); uStudents(); uAdmissions(); uUsers(); u5(); u6(); u7(); u8(); uOD();
+      u1(); u2(); u3(); uStudents(); uAdmissions(); uUsers(); u5(); u6(); u7(); u8(); uAudit(); uOD();
       uCOE1(); uCOE1b(); uCOE2(); uCOE3(); uCOE4(); uCOE5(); uEnq();
     };
   }, []);
@@ -1586,7 +1805,7 @@ export default function FeeOperations() {
                   feeHead: correctedHead,
                   semester: targetFee.semester || p.semester || "All",
                   receiptNo: targetReceiptNo
-                }).catch(() => {});
+                }).catch(() => { });
 
                 const recId = p.receiptDocId || `REC_${p.id}`;
                 await setDoc(doc(db, "fee_receipts", recId), {
@@ -1606,7 +1825,7 @@ export default function FeeOperations() {
                   receiptNo: targetReceiptNo,
                   paymentDate: p.verifiedAt || p.paymentDate || p.createdAt || Timestamp.now(),
                   items: [{ head: correctedHead, amount: correctedAmt, semester: targetFee.semester || "All", academicYear: p.academicYear || targetFee.academicYear || "2026-2027" }]
-                }, { merge: true }).catch(() => {});
+                }, { merge: true }).catch(() => { });
               }
             }
           }
@@ -1637,7 +1856,7 @@ export default function FeeOperations() {
                 chargedAmount: allocTotal,
                 feeHead: combinedHead,
                 ...(targetReceiptNo ? { receiptNo: targetReceiptNo } : {})
-              }).catch(() => {});
+              }).catch(() => { });
 
               const recId = p.receiptDocId || `REC_${p.id}`;
               await setDoc(doc(db, "fee_receipts", recId), {
@@ -1658,7 +1877,7 @@ export default function FeeOperations() {
                 paymentDate: p.verifiedAt || p.paymentDate || p.createdAt || Timestamp.now(),
                 createdAt: Timestamp.now(),
                 items: items
-              }, { merge: true }).catch(() => {});
+              }, { merge: true }).catch(() => { });
             }
           }
         }
@@ -1698,7 +1917,7 @@ export default function FeeOperations() {
                 await updateDoc(doc(db, "fee_payments", collP.id), {
                   receiptNo: disambiguatedNo,
                   receiptDocId: `REC_${collP.id}`
-                }).catch(() => {});
+                }).catch(() => { });
 
                 const recDocRef = doc(db, "fee_receipts", `REC_${collP.id}`);
                 const recSnap = await getDoc(recDocRef).catch(() => null);
@@ -1727,9 +1946,9 @@ export default function FeeOperations() {
                     items: Array.isArray(collP.allocations) && collP.allocations.length > 0
                       ? collP.allocations.map(a => ({ head: a.feeHead || a.head || "Fee", amount: Number(a.allocatedAmount || a.amount || 0) }))
                       : [{ head: collP.feeHead || "Fee", amount: Number(collP.chargedAmount || collP.amount || 0) }]
-                  }, { merge: true }).catch(() => {});
+                  }, { merge: true }).catch(() => { });
                 } else {
-                  await updateDoc(recDocRef, { receiptNo: disambiguatedNo }).catch(() => {});
+                  await updateDoc(recDocRef, { receiptNo: disambiguatedNo }).catch(() => { });
                 }
               }
             }
@@ -1751,11 +1970,11 @@ export default function FeeOperations() {
             const pReg = String(p.regNo || p.examNumber || p.uid || p.studentId || "").trim();
             const stdReceiptNo = normalizeStandardReceiptNo(rNo, p.academicYear, p.paymentDate || p.createdAt || p.verifiedAt, pReg);
             if (stdReceiptNo && stdReceiptNo !== rNo) {
-              await updateDoc(doc(db, "fee_payments", p.id), { receiptNo: stdReceiptNo }).catch(() => {});
+              await updateDoc(doc(db, "fee_payments", p.id), { receiptNo: stdReceiptNo }).catch(() => { });
               const recId = p.receiptDocId || `REC_${p.id}`;
               const recDocSnap = await getDoc(doc(db, "fee_receipts", recId)).catch(() => null);
               if (recDocSnap && recDocSnap.exists()) {
-                await updateDoc(doc(db, "fee_receipts", recId), { receiptNo: stdReceiptNo }).catch(() => {});
+                await updateDoc(doc(db, "fee_receipts", recId), { receiptNo: stdReceiptNo }).catch(() => { });
               }
             }
           }
@@ -1796,7 +2015,7 @@ export default function FeeOperations() {
             if (duplicateSuccess) {
               console.log("Auto-cleaning orphaned duplicate pending payment:", p.id);
               await deleteDoc(doc(db, "fee_payments", p.id)).catch(() => {
-                updateDoc(doc(db, "fee_payments", p.id), { status: "CANCELLED", remarks: "Orphaned duplicate auto-cleaned" }).catch(() => {});
+                updateDoc(doc(db, "fee_payments", p.id), { status: "CANCELLED", remarks: "Orphaned duplicate auto-cleaned" }).catch(() => { });
               });
             }
           }
@@ -1807,7 +2026,7 @@ export default function FeeOperations() {
             await updateDoc(doc(db, "fee_payments", p.id), {
               studentName: studentCanonicalName,
               displayName: studentCanonicalName
-            }).catch(() => {});
+            }).catch(() => { });
           }
         }
 
@@ -1818,7 +2037,7 @@ export default function FeeOperations() {
             console.log("Fixing studentName on fee_receipts doc:", r.id, "->", studentCanonicalName);
             await updateDoc(doc(db, "fee_receipts", r.id), {
               studentName: studentCanonicalName
-            }).catch(() => {});
+            }).catch(() => { });
           }
         }
 
@@ -1830,7 +2049,7 @@ export default function FeeOperations() {
             if (seenRef.has(key)) {
               console.log("Auto-cleaning duplicate receipt doc:", r.id);
               await deleteDoc(doc(db, "fee_receipts", r.id)).catch(() => {
-                updateDoc(doc(db, "fee_receipts", r.id), { status: "cancelled", reason: "Duplicate receipt auto-cleaned" }).catch(() => {});
+                updateDoc(doc(db, "fee_receipts", r.id), { status: "cancelled", reason: "Duplicate receipt auto-cleaned" }).catch(() => { });
               });
             } else {
               seenRef.set(key, r);
@@ -1849,7 +2068,7 @@ export default function FeeOperations() {
                 regNo: deleteField(),
                 examNumber: deleteField(),
                 studentId: deleteField()
-              }).catch(() => {});
+              }).catch(() => { });
             }
           }
         }
@@ -1872,7 +2091,7 @@ export default function FeeOperations() {
 
               console.log("Auto-cleaning duplicate ese_fee_registrations doc:", toDelete.id, "keeping:", toKeep.id);
               await deleteDoc(doc(db, "ese_fee_registrations", toDelete.id)).catch(() => {
-                updateDoc(doc(db, "ese_fee_registrations", toDelete.id), { status: "cancelled", remarks: "Auto-cleaned duplicate" }).catch(() => {});
+                updateDoc(doc(db, "ese_fee_registrations", toDelete.id), { status: "cancelled", remarks: "Auto-cleaned duplicate" }).catch(() => { });
               });
               seenEseOrders.set(key, toKeep);
             } else {
@@ -2160,56 +2379,56 @@ export default function FeeOperations() {
       let responseData = null;
 
       // Ensure student profile is complete in users collection for the target student
-        const studentUid = selectedStudent.id || selectedStudent.uid;
-        const targetProg = studentProg || "UG";
-        const targetBatch = studentBatch || "2026-2030";
-        const targetDept = studentDept || "";
-        const targetReg = studentReg || "";
+      const studentUid = selectedStudent.id || selectedStudent.uid;
+      const targetProg = studentProg || "UG";
+      const targetBatch = studentBatch || "2026-2030";
+      const targetDept = studentDept || "";
+      const targetReg = studentReg || "";
 
-        try {
-          const syncData = {
-            programme: targetProg,
-            batch: targetBatch,
-            department: targetDept,
-            regNo: targetReg,
-            examNumber: targetReg,
-            studentName: studentName,
-            displayName: studentName,
-            role: "Student",
-            studentId: studentUid
-          };
-
-          if (studentUid) {
-            await setDoc(doc(db, "users", studentUid), syncData, { merge: true });
-          }
-        } catch (syncErr) {
-          console.warn("User profile sync warning before payment:", syncErr);
-        }
-
-        const primaryFeeHead = allocationsToPass[0]?.feeHead || paymentForm.feeHead || "Tuition Fee";
-        const createSession = httpsCallable(functions, "createPaymentSession");
-        const fnResult = await createSession({
-          amount: amt,
-          feeHead: primaryFeeHead,
-          academicYear: targetAy,
-          returnUrl: `${returnUrl}`,
-          phone: studentPhone,
-          studentId: studentUid,
-          studentEmail: studentEmail,
-          studentName: studentName,
+      try {
+        const syncData = {
           programme: targetProg,
           batch: targetBatch,
           department: targetDept,
           regNo: targetReg,
-          allocations: allocationsToPass
-        });
-
-        const returnedOrderId = fnResult.data.orderId;
-        responseData = {
-          id: returnedOrderId,
-          payment_links: { web: fnResult.data.paymentUrl }
+          examNumber: targetReg,
+          studentName: studentName,
+          displayName: studentName,
+          role: "Student",
+          studentId: studentUid
         };
-        orderId = returnedOrderId;
+
+        if (studentUid) {
+          await setDoc(doc(db, "users", studentUid), syncData, { merge: true });
+        }
+      } catch (syncErr) {
+        console.warn("User profile sync warning before payment:", syncErr);
+      }
+
+      const primaryFeeHead = allocationsToPass[0]?.feeHead || paymentForm.feeHead || "Tuition Fee";
+      const createSession = httpsCallable(functions, "createPaymentSession");
+      const fnResult = await createSession({
+        amount: amt,
+        feeHead: primaryFeeHead,
+        academicYear: targetAy,
+        returnUrl: `${returnUrl}`,
+        phone: studentPhone,
+        studentId: studentUid,
+        studentEmail: studentEmail,
+        studentName: studentName,
+        programme: targetProg,
+        batch: targetBatch,
+        department: targetDept,
+        regNo: targetReg,
+        allocations: allocationsToPass
+      });
+
+      const returnedOrderId = fnResult.data.orderId;
+      responseData = {
+        id: returnedOrderId,
+        payment_links: { web: fnResult.data.paymentUrl }
+      };
+      orderId = returnedOrderId;
 
       if (!responseData?.payment_links?.web) {
         throw new Error("Unable to obtain payment URL from HDFC SmartGateway");
@@ -2382,18 +2601,361 @@ export default function FeeOperations() {
     }
   };
 
+  const handleSelectConcessionStudent = async (s) => {
+    if (!s) return;
+    const reg = s.regNo || s.examNumber || s.rollNo || "";
+    const app = s.applicationNo || s.enquiryId || s.admissionNo || "";
+    const name = s.displayName || s.studentName || s.name || "";
+    const bYears = getBatchAcademicYears(s.batch);
+    const defaultYears = bYears.length > 0 ? bYears : ["2025-2026", "2026-2027", "2027-2028", "2028-2029"];
+    let foundQuota = getQuota(s) || getQuota(s._profile_data) || "";
+    let foundCategory = getCategory(s) || getCategory(s._profile_data) || "";
+    let foundStage = s._profile_data?.transportStage || s.transportStage || "";
+
+    setConcessionForm(prev => ({
+      ...prev,
+      studentId: s.uid || s.id || s._docId || "",
+      studentName: name,
+      regNo: reg,
+      examNumber: reg || app,
+      applicationNo: app,
+      batch: s.batch || "",
+      department: s.department || "",
+      programme: s.programme || "",
+      quota: foundQuota,
+      category: foundCategory,
+      transportStage: foundStage,
+      academicYears: defaultYears,
+      academicYear: "ALL",
+      feeHeads: [],
+      feeHead: ""
+    }));
+    setConcessionSearchQuery("");
+
+    // Resolve missing quota / category / transportStage asynchronously if needed
+    if ((!foundQuota || !foundCategory || !foundStage) && (reg || app)) {
+      try {
+        if (reg) {
+          const idxSnap = await getDoc(doc(db, "student_index", sanitizeKey(reg)));
+          if (idxSnap.exists() && idxSnap.data().studentDocId) {
+            const sSnap = await getDoc(doc(db, "students", idxSnap.data().studentDocId));
+            if (sSnap.exists()) {
+              const extra = sSnap.data()._student_data?.[reg] || {};
+              if (!foundQuota) foundQuota = getQuota(extra);
+              if (!foundCategory) foundCategory = getCategory(extra);
+              if (!foundStage) foundStage = extra.transportStage || "";
+            }
+          }
+        }
+        if ((!foundQuota || !foundCategory) && (app || reg)) {
+          for (const k of [app, reg].filter(Boolean)) {
+            const q1 = await getDocs(query(collection(db, "enquiries"), where("applicationNo", "==", k)));
+            if (!q1.empty) {
+              const d = q1.docs[0].data();
+              if (!foundQuota) foundQuota = getQuota(d);
+              if (!foundCategory) foundCategory = getCategory(d);
+              if (!foundStage) foundStage = d.transportStage || "";
+              break;
+            }
+          }
+        }
+        if (foundQuota || foundCategory || foundStage) {
+          setConcessionForm(prev => ({
+            ...prev,
+            quota: foundQuota || prev.quota,
+            category: foundCategory || prev.category,
+            transportStage: foundStage || prev.transportStage
+          }));
+        }
+      } catch (_) {}
+    }
+  };
+
+  const handleClearConcessionStudent = () => {
+    setConcessionForm(prev => ({
+      ...prev,
+      studentId: "",
+      studentName: "",
+      regNo: "",
+      examNumber: "",
+      applicationNo: "",
+      batch: "",
+      department: "",
+      programme: "",
+      quota: "",
+      category: "",
+      transportStage: "",
+      academicYears: [],
+      academicYear: "ALL",
+      feeHeads: [],
+      feeHead: ""
+    }));
+    setConcessionSearchQuery("");
+  };
+
+  const handleToggleConcessionFeeHead = (headName) => {
+    setConcessionForm(prev => {
+      const current = Array.isArray(prev.feeHeads) ? [...prev.feeHeads] : [];
+      const exists = current.some(h => normHead(h) === normHead(headName));
+      const updated = exists
+        ? current.filter(h => normHead(h) !== normHead(headName))
+        : [...current, headName];
+
+      let nextAmount = prev.amount;
+      if (prev.percentage && Number(prev.percentage) > 0 && updated.length > 0) {
+        const selectedTotal = concessionStudentFeeHeads
+          .filter(fh => updated.some(uh => normHead(uh) === normHead(fh.head)))
+          .reduce((s, fh) => s + (fh.totalAmount || 0), 0);
+        if (selectedTotal > 0) {
+          nextAmount = String(Math.round((selectedTotal * Number(prev.percentage)) / 100));
+        }
+      }
+      return {
+        ...prev,
+        feeHeads: updated,
+        feeHead: updated.join(", "),
+        amount: nextAmount
+      };
+    });
+  };
+
+  const handleSelectAllConcessionFeeHeads = () => {
+    const allHeads = concessionStudentFeeHeads.map(fh => fh.head);
+    setConcessionForm(prev => {
+      const current = prev.feeHeads || [];
+      const isAllSelected = allHeads.length > 0 && allHeads.every(h => current.some(ch => normHead(ch) === normHead(h)));
+      const updated = isAllSelected ? [] : [...allHeads];
+      let nextAmount = prev.amount;
+      if (prev.percentage && Number(prev.percentage) > 0 && updated.length > 0) {
+        const selectedTotal = concessionStudentFeeHeads.reduce((s, fh) => s + (fh.totalAmount || 0), 0);
+        if (selectedTotal > 0) {
+          nextAmount = String(Math.round((selectedTotal * Number(prev.percentage)) / 100));
+        }
+      }
+      return {
+        ...prev,
+        feeHeads: updated,
+        feeHead: updated.join(", "),
+        amount: nextAmount
+      };
+    });
+  };
+
+  const handleToggleConcessionYear = (ay) => {
+    const current = concessionForm.academicYears || [];
+    let updated;
+    if (current.includes(ay)) {
+      updated = current.filter(y => y !== ay);
+    } else {
+      updated = [...current, ay];
+    }
+    const allAvailable = concessionBatchAcademicYears.length > 0
+      ? concessionBatchAcademicYears
+      : ["2024-2025", "2025-2026", "2026-2027", "2027-2028"];
+    const isAll = updated.length > 0 && allAvailable.length > 0 && updated.length === allAvailable.length;
+    setConcessionForm(prev => ({
+      ...prev,
+      academicYears: updated,
+      academicYear: isAll ? "ALL" : updated.join(", ")
+    }));
+  };
+
+  const handleSelectAllConcessionYears = () => {
+    const allAvailable = concessionBatchAcademicYears.length > 0
+      ? concessionBatchAcademicYears
+      : ["2024-2025", "2025-2026", "2026-2027", "2027-2028"];
+    const current = concessionForm.academicYears || [];
+    const isAllSelected = current.length === allAvailable.length;
+    const updated = isAllSelected ? [] : [...allAvailable];
+    setConcessionForm(prev => ({
+      ...prev,
+      academicYears: updated,
+      academicYear: isAllSelected ? "" : "ALL"
+    }));
+  };
+
+  const handleConcessionDocUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const MAX_SIZE = 30 * 1024; // 30 KB
+    if (file.size > MAX_SIZE) {
+      showToast(`Document size exceeds 30 KB limit. Selected file is ${(file.size / 1024).toFixed(1)} KB.`, "error");
+      e.target.value = "";
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const base64Data = event.target?.result;
+      setConcessionForm(prev => ({
+        ...prev,
+        documentUrl: base64Data,
+        documentName: file.name,
+        documentSize: file.size,
+        documentType: file.type
+      }));
+      showToast(`Document "${file.name}" (${(file.size / 1024).toFixed(1)} KB) attached successfully`);
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleSaveConcession = async () => {
-    if (!concessionForm.studentName || (!concessionForm.amount && !concessionForm.percentage)) return;
+    if (!concessionForm.studentName || (!concessionForm.amount && !concessionForm.percentage)) {
+      showToast("Please select a student and enter an amount or percentage", "error");
+      return;
+    }
+    const allAvailable = concessionBatchAcademicYears.length > 0
+      ? concessionBatchAcademicYears
+      : ["2024-2025", "2025-2026", "2026-2027", "2027-2028"];
+    const chosenYears = (concessionForm.academicYears && concessionForm.academicYears.length > 0)
+      ? concessionForm.academicYears
+      : (concessionBatchAcademicYears.length > 0 ? concessionBatchAcademicYears : ["ALL"]);
+
+    if (!chosenYears.length) {
+      showToast("Please select at least one academic year for the concession", "error");
+      return;
+    }
+
+    const chosenHeads = Array.isArray(concessionForm.feeHeads) ? concessionForm.feeHeads.filter(Boolean) : [];
+    if (concessionStudentFeeHeads.length > 0 && chosenHeads.length === 0) {
+      showToast("Please select at least one fee head for this concession", "error");
+      return;
+    }
+
     setSaving(true);
     try {
       const amt = concessionForm.amount ? Number(concessionForm.amount) : 0;
       const pct = concessionForm.percentage ? Number(concessionForm.percentage) : 0;
-      await addDoc(collection(db, "fee_concessions"), { ...concessionForm, amount: amt, percentage: pct, appliedAt: Timestamp.now(), validTill: concessionForm.validTill ? Timestamp.fromDate(new Date(concessionForm.validTill)) : null, createdAt: Timestamp.now() });
-      showToast("Concession applied");
+      const isAllYears = allAvailable.length > 0 && chosenYears.length === allAvailable.length;
+      const ayDisplayStr = isAllYears ? "ALL" : chosenYears.join(", ");
+      const headsDisplayStr = chosenHeads.join(", ");
+      const configuredFeeTotal = chosenHeads.length > 0
+        ? concessionStudentFeeHeads
+            .filter(fh => chosenHeads.some(uh => normHead(uh) === normHead(fh.head)))
+            .reduce((s, fh) => s + (fh.totalAmount || 0), 0)
+        : concessionStudentFeeHeads.reduce((s, fh) => s + (fh.totalAmount || 0), 0);
+
+      const payload = {
+        studentId: concessionForm.studentId || "",
+        uid: concessionForm.studentId || "",
+        studentName: concessionForm.studentName || "",
+        name: concessionForm.studentName || "",
+        regNo: concessionForm.regNo || concessionForm.examNumber || "",
+        studentRegNo: concessionForm.regNo || concessionForm.examNumber || "",
+        examNumber: concessionForm.examNumber || concessionForm.regNo || "",
+        applicationNo: concessionForm.applicationNo || "",
+        batch: concessionForm.batch || "",
+        department: concessionForm.department || "",
+        programme: concessionForm.programme || "",
+        quota: concessionForm.quota || "",
+        category: concessionForm.category || "",
+        type: concessionForm.type || "Merit",
+        amount: amt,
+        percentage: pct,
+        configuredFeeTotal,
+        academicYears: chosenYears,
+        academicYear: ayDisplayStr,
+        validAcademicYear: ayDisplayStr,
+        feeHeads: chosenHeads,
+        feeHead: headsDisplayStr,
+        remarks: concessionForm.remarks || "",
+        documentUrl: concessionForm.documentUrl || "",
+        documentName: concessionForm.documentName || "",
+        documentSize: concessionForm.documentSize || 0,
+        documentType: concessionForm.documentType || "",
+        status: editConcessionId ? (concessionForm.status || "pending") : "pending",
+        appliedAt: Timestamp.now(),
+        createdAt: Timestamp.now(),
+        submittedAt: Timestamp.now(),
+        submittedBy: auth.currentUser?.email || "Accounts Office"
+      };
+
+      if (editConcessionId) {
+        await updateDoc(doc(db, "fee_concessions", editConcessionId), { ...payload, updatedAt: Timestamp.now() });
+        showToast("Concession updated successfully");
+      } else {
+        await addDoc(collection(db, "fee_concessions"), payload);
+        showToast("Concession submitted to Principal for approval");
+      }
+
       setShowConcessionModal(false);
-      setConcessionForm({ studentId: "", studentName: "", examNumber: "", type: "Merit", amount: "", percentage: "", validTill: "", status: "pending", remarks: "" });
-    } catch (err) { showToast("Error saving concession", "error"); }
-    finally { setSaving(false); }
+      setEditConcessionId(null);
+      setConcessionForm(INITIAL_CONCESSION_FORM);
+      setConcessionSearchQuery("");
+    } catch (err) {
+      console.error("Error saving concession:", err);
+      showToast("Error saving concession: " + err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleEditConcession = (c) => {
+    setEditConcessionId(c.id);
+    let ayList = [];
+    if (Array.isArray(c.academicYears) && c.academicYears.length > 0) {
+      ayList = c.academicYears;
+    } else if (c.academicYear) {
+      if (c.academicYear === "ALL" || c.academicYear === "All Academic Years") {
+        ayList = getBatchAcademicYears(c.batch);
+      } else {
+        ayList = c.academicYear.split(",").map(s => s.trim()).filter(Boolean);
+      }
+    }
+    const headsList = Array.isArray(c.feeHeads) && c.feeHeads.length > 0
+      ? c.feeHeads
+      : (c.feeHead ? String(c.feeHead).split(",").map(s => s.trim()).filter(Boolean) : []);
+    setConcessionForm({
+      studentId: c.studentId || c.uid || "",
+      studentName: c.studentName || c.name || "",
+      regNo: c.regNo || c.examNumber || "",
+      examNumber: c.examNumber || c.regNo || "",
+      applicationNo: c.applicationNo || "",
+      batch: c.batch || "",
+      department: c.department || "",
+      programme: c.programme || "",
+      quota: c.quota || "",
+      category: c.category || "",
+      transportStage: c.transportStage || "",
+      type: c.type || "Merit",
+      amount: c.amount ? String(c.amount) : "",
+      percentage: c.percentage ? String(c.percentage) : "",
+      academicYears: ayList,
+      academicYear: c.academicYear || c.validAcademicYear || "ALL",
+      feeHeads: headsList,
+      feeHead: headsList.join(", "),
+      remarks: c.remarks || "",
+      documentUrl: c.documentUrl || "",
+      documentName: c.documentName || "",
+      documentSize: c.documentSize || 0,
+      documentType: c.documentType || "",
+      status: c.status || "approved"
+    });
+    setShowConcessionModal(true);
+  };
+
+  const handleToggleConcessionStatus = async (concessionId, currentStatus) => {
+    try {
+      const newStatus = currentStatus === "approved" ? "rejected" : "approved";
+      await updateDoc(doc(db, "fee_concessions", concessionId), {
+        status: newStatus,
+        updatedAt: Timestamp.now()
+      });
+      showToast(`Concession status updated to ${newStatus}`);
+    } catch (err) {
+      showToast("Error updating status: " + err.message, "error");
+    }
+  };
+
+  const handleDeleteConcession = async (concessionId) => {
+    if (!window.confirm("Are you sure you want to delete this concession?")) return;
+    try {
+      await deleteDoc(doc(db, "fee_concessions", concessionId));
+      showToast("Concession deleted");
+    } catch (err) {
+      showToast("Error deleting concession: " + err.message, "error");
+    }
   };
 
   const cancelReceipt = async (receiptId, reason) => {
@@ -2716,7 +3278,7 @@ export default function FeeOperations() {
           }
         });
       }
-    } catch (_) {}
+    } catch (_) { }
 
     // 2. Batches from fee configurations configured by admin for this programme
     feeConfigs.forEach(f => {
@@ -3244,11 +3806,14 @@ export default function FeeOperations() {
 
     const getTxnIdentifiers = (record) => {
       const keys = [];
-      if (record.id) keys.push(String(record.id).trim().toLowerCase());
-      if (record.orderId) keys.push(String(record.orderId).trim().toLowerCase());
-      if (record.hdfcOrderId) keys.push(String(record.hdfcOrderId).trim().toLowerCase());
-      if (record.refNo) keys.push(String(record.refNo).trim().toLowerCase());
-      if (record.receiptNo) keys.push(String(record.receiptNo).trim().toLowerCase());
+      if (record.id) keys.push(`id_${String(record.id).trim().toLowerCase()}`);
+      if (record.orderId) keys.push(`ord_${String(record.orderId).trim().toLowerCase()}`);
+      if (record.hdfcOrderId) keys.push(`hdfc_${String(record.hdfcOrderId).trim().toLowerCase()}`);
+      if (record.refNo) keys.push(`ref_${String(record.refNo).trim().toLowerCase()}`);
+      // Only fall back to receiptNo when no orderId/hdfcOrderId exists, so distinct orders with colliding receiptNos never hide each other
+      if (!record.orderId && !record.hdfcOrderId && record.receiptNo) {
+        keys.push(`rec_${String(record.receiptNo).trim().toLowerCase()}`);
+      }
       const rrn = record.gatewayResponse?.rrn || record.rrn;
       if (rrn) keys.push(`rrn_${String(rrn).trim().toLowerCase()}`);
       return keys;
@@ -3369,6 +3934,8 @@ export default function FeeOperations() {
     const pendingStudentPayments = payments.filter(p => {
       if (!matchesStudent(p)) return false;
       const st = String(p.status || "").toUpperCase().trim();
+      const hst = String(p.hdfcStatus || "").toUpperCase().trim();
+      if (st === "NEW" || hst === "NEW" || st === "CANCELLED" || st === "ABANDONED" || st === "EXPIRED") return false;
       if (st !== "PENDING" && st !== "STARTED" && st !== "AUTHORIZING") return false;
 
       const pAmt = Number(p.amount || p.chargedAmount || 0);
@@ -3384,7 +3951,10 @@ export default function FeeOperations() {
     });
 
     const allStudentPayments = [...studentPayments, ...appPayments].sort((a, b) => {
-      const getTS = (p) => p.paymentDate || p.createdAt || p.verifiedAt || 0;
+      const getTS = (p) => {
+        const isGw = p.isOnline || (p.mode || "").toLowerCase().includes("gateway") || Boolean(p.hdfcOrderId);
+        return (isGw && p.createdAt) ? p.createdAt : (p.paymentDate || p.createdAt || p.verifiedAt || 0);
+      };
       const da = getTS(a).toDate ? getTS(a).toDate() : new Date(getTS(a));
       const dbVal = getTS(b).toDate ? getTS(b).toDate() : new Date(getTS(b));
       return dbVal - da;
@@ -3409,13 +3979,33 @@ export default function FeeOperations() {
 
     // Concessions for selected student
     const studentConcessions = concessions.filter(c => {
-      const cReg = (c.regNo || c.studentRegNo || "").trim().toLowerCase();
-      const sReg = (selectedStudent.regNo || selectedStudent.examNumber || "").trim().toLowerCase();
-      return (cReg && sReg && cReg === sReg) || (c.studentId && c.studentId === selectedStudent.id);
-    });
-    const totalConcessions = studentConcessions.reduce((s, c) => s + Number(c.amount || 0), 0);
+      const cReg = (c.regNo || c.studentRegNo || c.examNumber || c.applicationNo || "").trim().toLowerCase();
+      const sReg = (selectedStudent.regNo || selectedStudent.examNumber || selectedStudent.rollNo || "").trim().toLowerCase();
+      const sApp = (selectedStudent.applicationNo || selectedStudent.enquiryId || "").trim().toLowerCase();
+      const sUid = (selectedStudent.uid || selectedStudent.id || "").trim().toLowerCase();
+      const cUid = (c.studentId || c.uid || "").trim().toLowerCase();
+      const sName = (selectedStudent.displayName || selectedStudent.studentName || selectedStudent.name || "").trim().toLowerCase();
+      const cName = (c.studentName || c.name || "").trim().toLowerCase();
 
-    const currentOutstanding = Math.max(0, currentFees - totalPaid - totalConcessions);
+      const matchReg = (cReg && sReg && cReg === sReg) || (cReg && sApp && cReg === sApp);
+      const matchId = (cUid && sUid && cUid === sUid);
+      const matchName = (cName && sName && cName === sName);
+
+      const isStatusOk = c.status === "approved" || !c.status;
+      return (matchReg || matchId || matchName) && isStatusOk;
+    });
+
+    // Concessions strictly applicable to active term (activeAy)
+    const activeTermConcessions = studentConcessions.filter(c => isConcessionApplicableToYear(c, activeAy));
+    const activeTermConcessionAmount = activeTermConcessions.reduce((s, c) => s + Number(c.amount || 0), 0);
+
+    // Concessions applicable across configured fees (overall balance)
+    const overallApplicableConcessions = studentConcessions.filter(c => {
+      return fees.some(f => isConcessionApplicableToYear(c, f.academicYear));
+    });
+    const totalConcessions = (overallApplicableConcessions.length ? overallApplicableConcessions : studentConcessions).reduce((s, c) => s + Number(c.amount || 0), 0);
+
+    const currentOutstanding = Math.max(0, currentFees - totalPaid - activeTermConcessionAmount);
     const totalOutstanding = Math.max(0, totalFees - totalPaid - totalConcessions);
 
     // Each portal payment reduces exactly ONE config (year-tagged → that year,
@@ -3438,9 +4028,31 @@ export default function FeeOperations() {
         semester: f.semester || 'All',
         amount: f.amount || 0,
         paid: pfh,
+        concession: 0,
         due: Math.max(0, (f.amount || 0) - pfh),
         isOpeningDue: Boolean(f.isOpeningDue)
       };
+    });
+
+    // Deduct approved concessions from matching fee head rows (supports both head-scoped and legacy all-head concessions)
+    studentConcessions.forEach(c => {
+      let rem = Number(c.amount || 0);
+      if (rem <= 0) return;
+      const cHeads = Array.isArray(c.feeHeads) && c.feeHeads.length > 0
+        ? c.feeHeads.map(h => normHead(h))
+        : (c.feeHead ? String(c.feeHead).split(",").map(s => normHead(s)).filter(Boolean) : []);
+
+      headBreakdown.forEach(row => {
+        if (rem <= 0 || row.due <= 0) return;
+        const yearMatches = isConcessionApplicableToYear(c, row.academicYear);
+        const headMatches = cHeads.length === 0 || cHeads.includes(normHead(row.head));
+        if (yearMatches && headMatches) {
+          const applyAmt = Math.min(rem, row.due);
+          row.concession += applyAmt;
+          row.due = Math.max(0, row.due - applyAmt);
+          rem -= applyAmt;
+        }
+      });
     });
 
     const sortedBreakdown = [...headBreakdown].sort((a, b) => {
@@ -3462,6 +4074,7 @@ export default function FeeOperations() {
       totalFees,
       totalPaid,
       totalConcessions,
+      studentConcessions,
       outstanding: currentOutstanding,
       totalOutstanding,
       pendingStudentPayments,
@@ -3685,8 +4298,11 @@ export default function FeeOperations() {
                 ? "Cheque"
                 : "Online";
 
-      const paymentDate = p.verifiedAt || p.createdAt || p.paymentDate || matchedReceipt?.paymentDate;
-      const ay = p.academicYear || matchedReceipt?.academicYear || getPaymentAcademicYear(p, semesterConfigs);
+      // Genuine payment creation timestamp must be prioritized for all online/gateway payments
+      const paymentDate = (isGateway && p.createdAt)
+        ? p.createdAt
+        : (p.createdAt || p.paymentDate || matchedReceipt?.paymentDate);
+      const ay = getPaymentAuditAcademicYear({ ...p, paymentDate, academicYear: p.academicYear || matchedReceipt?.academicYear }, feeAuditRanges);
 
       // Multi-head allocation & amount resolution:
       let effectiveHead = p.feeHead;
@@ -3739,11 +4355,11 @@ export default function FeeOperations() {
           ? matchedReceipt.items
           : (Array.isArray(p.allocations) && p.allocations.length > 0)
             ? p.allocations.map(a => ({
-                head: a.feeHead || a.head,
-                amount: Number(a.allocatedAmount || a.amount || 0),
-                academicYear: a.academicYear || ay,
-                semester: a.semester || p.semester || "All"
-              }))
+              head: a.feeHead || a.head,
+              amount: Number(a.allocatedAmount || a.amount || 0),
+              academicYear: a.academicYear || ay,
+              semester: a.semester || p.semester || "All"
+            }))
             : (Array.isArray(p.items) && p.items.length > 0)
               ? p.items
               : [{ head: effectiveHead || "Fee", amount: effectiveAmount, academicYear: ay, semester: effectiveSemester || "All" }];
@@ -3756,7 +4372,8 @@ export default function FeeOperations() {
 
       const rawReceiptNo = p.receiptNo || matchedReceipt?.receiptNo || p.orderId || p.id;
       const receiptNo = normalizeStandardReceiptNo(rawReceiptNo, ay, paymentDate, resolvedReg);
-      const orderId = p.orderId || matchedReceipt?.orderId || p.id;
+      const rawOrderId = p.orderId || matchedReceipt?.orderId || p.id;
+      const orderId = isGateway ? String(rawOrderId).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim() : String(rawOrderId).toUpperCase().trim();
       const studentName = p.studentName || matchedReceipt?.studentName || sMeta?.displayName || sMeta?.studentName || sMeta?.name || "Student";
       const rawDept = (p.department && p.department !== "—" ? p.department : sMeta?.department) || matchedReceipt?.department || "—";
       const department = displayDept(rawDept);
@@ -3792,8 +4409,8 @@ export default function FeeOperations() {
         items: effectiveItems,
         allocations: p.allocations || effectiveItems,
         rawRecord: {
-          ...(p || {}),
           ...(matchedReceipt || {}),
+          ...(p || {}),
           receiptNo,
           amount: effectiveAmount,
           chargedAmount: effectiveAmount,
@@ -3801,7 +4418,9 @@ export default function FeeOperations() {
           items: effectiveItems,
           allocations: p.allocations || effectiveItems,
           regNo: resolvedReg,
-          examNumber: resolvedReg
+          examNumber: resolvedReg,
+          createdAt: (isGateway && p.createdAt) ? p.createdAt : (p.createdAt || matchedReceipt?.createdAt),
+          paymentDate: (isGateway && p.createdAt) ? p.createdAt : (p.paymentDate || p.createdAt || matchedReceipt?.paymentDate)
         }
       };
     });
@@ -3855,11 +4474,23 @@ export default function FeeOperations() {
                 ? "Cheque"
                 : "Online";
 
-      const paymentDate = r.paymentDate || r.createdAt;
-      const ay = r.academicYear || getPaymentAcademicYear(r, semesterConfigs);
+      const rawOId = String(r.orderId || r.refNo || "").trim();
+      const cleanOId = rawOId.replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toLowerCase();
+      const cleanRecNo = String(r.receiptNo || "").trim().toLowerCase();
+      const matchedPayment = payments.find(p => {
+        const pClean = String(p.orderId || p.id || p.hdfcOrderId || "").replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toLowerCase();
+        const pCleanRec = String(p.receiptNo || "").trim().toLowerCase();
+        if (cleanOId && pClean && cleanOId === pClean) return true;
+        if (cleanRecNo && pCleanRec && cleanRecNo === pCleanRec) return true;
+        return false;
+      });
+      const paymentDate = (isGateway && matchedPayment?.createdAt)
+        ? matchedPayment.createdAt
+        : (matchedPayment?.createdAt || r.paymentDate || r.createdAt);
+      const ay = getPaymentAuditAcademicYear({ ...r, paymentDate }, feeAuditRanges);
       const rawReceiptNo = r.receiptNo || r.orderId || r.id;
       const receiptNo = normalizeStandardReceiptNo(rawReceiptNo, ay, paymentDate, resolvedReg);
-      const orderId = r.orderId || r.receiptNo || r.id;
+      const orderId = isGateway ? String(r.orderId || r.receiptNo || r.id).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim() : String(r.orderId || r.receiptNo || r.id).toUpperCase().trim();
       const studentName = r.studentName || sMeta?.displayName || sMeta?.studentName || sMeta?.name || "Student";
       const rawDept = (r.department && r.department !== "—" ? r.department : sMeta?.department) || "—";
       const department = displayDept(rawDept);
@@ -3901,7 +4532,18 @@ export default function FeeOperations() {
         isCoe: false,
         items: rItems,
         allocations: r.allocations || rItems,
-        rawRecord: { ...(r || {}), receiptNo, feeHead: combinedHead, amount: amt, items: rItems, regNo: resolvedReg, examNumber: resolvedReg }
+        rawRecord: {
+          ...(r || {}),
+          ...(matchedPayment || {}),
+          receiptNo,
+          feeHead: combinedHead,
+          amount: amt,
+          items: rItems,
+          regNo: resolvedReg,
+          examNumber: resolvedReg,
+          createdAt: (isGateway && matchedPayment?.createdAt) ? matchedPayment.createdAt : (matchedPayment?.createdAt || r.createdAt),
+          paymentDate
+        }
       });
     });
 
@@ -3960,7 +4602,7 @@ export default function FeeOperations() {
       const orderId = (p.orderId || p.transactionId || (p.id && !p.id.startsWith("ESE_") ? p.id : "") || "").trim();
       const receiptNo = (p.receiptNo || (orderId ? `REC-ESE-${orderId}` : `ESE-${p.id}`)).trim();
       const paymentDate = p.paidAt || p.paymentDate || p.appliedAt || p.createdAt || p.timestamp || p.verifiedAt;
-      let ay = p.academicYear || (p.examSession ? p.examSession : null) || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027";
+      let ay = getPaymentAuditAcademicYear({ ...p, paymentDate, academicYear: p.academicYear || (p.examSession ? p.examSession : null) }, feeAuditRanges) || "2026-2027";
       if (typeof ay === "string" && ay.trim().length === 4 && !ay.includes("-")) {
         ay = `${ay.trim()}-${Number(ay.trim()) + 1}`;
       }
@@ -4040,7 +4682,7 @@ export default function FeeOperations() {
       const orderId = (p.orderId || p.electronicBill?.transactionId || p.transactionId || "").trim();
       const receiptNo = (p.receiptNo || (orderId ? `REC-PHOTO-${orderId}` : `PHOTO-${p.id}`)).trim();
       const paymentDate = p.paidAt || p.paymentDate || p.appliedAt || p.createdAt;
-      const ay = p.academicYear || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027";
+      const ay = getPaymentAuditAcademicYear({ ...p, paymentDate }, feeAuditRanges) || "2026-2027";
 
       const normReceipt = (receiptNo || "").toLowerCase();
       const normOrder = (orderId || "").toLowerCase();
@@ -4117,7 +4759,7 @@ export default function FeeOperations() {
       const orderId = (p.orderId || p.electronicBill?.transactionId || p.transactionId || "").trim();
       const receiptNo = (p.receiptNo || (orderId ? `REC-REVAL-${orderId}` : `REVAL-${p.id}`)).trim();
       const paymentDate = p.paidAt || p.paymentDate || p.appliedAt || p.createdAt;
-      const ay = p.academicYear || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027";
+      const ay = getPaymentAuditAcademicYear({ ...p, paymentDate }, feeAuditRanges) || "2026-2027";
 
       const normReceipt = (receiptNo || "").toLowerCase();
       const normOrder = (orderId || "").toLowerCase();
@@ -4194,7 +4836,7 @@ export default function FeeOperations() {
       const orderId = (p.orderId || p.electronicBill?.transactionId || p.transactionId || "").trim();
       const receiptNo = (p.receiptNo || (orderId ? `REC-REVIEW-${orderId}` : `REVIEW-${p.id}`)).trim();
       const paymentDate = p.paidAt || p.paymentDate || p.appliedAt || p.createdAt;
-      const ay = p.academicYear || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027";
+      const ay = getPaymentAuditAcademicYear({ ...p, paymentDate }, feeAuditRanges) || "2026-2027";
 
       const normReceipt = (receiptNo || "").toLowerCase();
       const normOrder = (orderId || "").toLowerCase();
@@ -4289,7 +4931,7 @@ export default function FeeOperations() {
       const resolvedSem = p.semester || p.sem || sMeta?.semester || "";
 
       const paymentDate = p.verifiedAt || p.createdAt || p.paymentDate;
-      const ay = p.academicYear || getPaymentAcademicYear(p, semesterConfigs) || "2026-2027";
+      const ay = getPaymentAuditAcademicYear({ ...p, paymentDate }, feeAuditRanges) || "2026-2027";
 
       const studentTxnKey = `${(resolvedReg || "").toLowerCase()}_${head.toLowerCase()}_${amt}_${normOrder || normReceipt}`;
       if (seenCoeKeys.has(studentTxnKey)) return;
@@ -4339,12 +4981,12 @@ export default function FeeOperations() {
       const rawPayments = Array.isArray(enq.payments) && enq.payments.length > 0
         ? enq.payments
         : (enq.feeAmount ? [{
-            feeCategory: enq.feeCategory || "Application Fee",
-            feeAmount: enq.feeAmount,
-            paymentMode: enq.paymentMode || "cash",
-            paymentDate: enq.paymentDate || enq.enquiryDate,
-            upiNumber: enq.upiNumber || ""
-          }] : []);
+          feeCategory: enq.feeCategory || "Application Fee",
+          feeAmount: enq.feeAmount,
+          paymentMode: enq.paymentMode || "cash",
+          paymentDate: enq.paymentDate || enq.enquiryDate,
+          upiNumber: enq.upiNumber || ""
+        }] : []);
 
       rawPayments.forEach((p, idx) => {
         const amt = Number(p.feeAmount);
@@ -4364,22 +5006,22 @@ export default function FeeOperations() {
         const rawMode = String(p.paymentMode || "cash").toLowerCase();
         const resolvedMode = (rawMode === "cash" || rawMode.includes("hand")) ? "cash"
           : (rawMode === "pay_online" || rawMode === "upi" || rawMode === "online" || Boolean(p.upiNumber)) ? "upi"
-          : rawMode === "dd" ? "dd"
-          : rawMode === "cheque" ? "cheque"
-          : "cash";
+            : rawMode === "dd" ? "dd"
+              : rawMode === "cheque" ? "cheque"
+                : "cash";
 
         const displayMode = resolvedMode === "cash" ? "Cash"
           : resolvedMode === "upi" ? "UPI"
-          : resolvedMode === "dd" ? "DD"
-          : resolvedMode === "cheque" ? "Cheque"
-          : "Cash";
+            : resolvedMode === "dd" ? "DD"
+              : resolvedMode === "cheque" ? "Cheque"
+                : "Cash";
 
         const resolvedProg = enq.programme || (/pg|mba|mca|me/i.test(enq.department || "") ? "PG" : "UG");
         const resolvedDept = enq.department || enq.departmentName || "—";
         const resolvedBatch = deriveBatch(enq.batch, appNo, resolvedDept);
         const feeHead = p.feeCategory || (enq.status === "Admission" || enq.status === "Approved" ? "Admission Fee" : "Application Fee");
         const paymentDate = p.paymentDate || enq.enquiryDate || enq.admissionDate || enq.createdAt;
-        const ay = enq.academicYear || getPaymentAcademicYear({ paymentDate, createdAt: paymentDate }, semesterConfigs) || "2026-2027";
+        const ay = getPaymentAuditAcademicYear({ paymentDate, createdAt: paymentDate, academicYear: enq.academicYear }, feeAuditRanges) || "2026-2027";
         const studentName = enq.studentName || `${enq.firstName || ""} ${enq.lastName || ""}`.trim() || "Student";
 
         enquiryItems.push({
@@ -4429,7 +5071,9 @@ export default function FeeOperations() {
       const keysToCheck = [];
       if (oId) keysToCheck.push(`o_${oId}`);
       if (rNo && regNo) keysToCheck.push(`r_${rNo}_${regNo}`);
-      if (regNo && feeHead && amt > 0) {
+      // Only use composite (student + head + amount) fallback when a legacy record has neither orderId nor receiptNo,
+      // so separate installments of the same amount on different dates/orders are never dropped as duplicates.
+      if (!oId && !rNo && regNo && feeHead && amt > 0) {
         keysToCheck.push(`comp_${regNo}_${feeHead}_${amt}`);
       }
 
@@ -4440,13 +5084,17 @@ export default function FeeOperations() {
           const uReg = (u.examNumber || u.regNo || u.studentId || u.studentName || "").trim().toLowerCase();
           const isSameStudent = !regNo || !uReg || uReg === regNo;
           if (!isSameStudent) return false;
+          const uOId = (u.orderId || u.refNo || "").trim().toLowerCase();
+          const uRNo = (u.receiptNo || "").trim().toLowerCase();
+          if (oId && uOId && oId !== uOId) return false;
+          if (rNo && uRNo && rNo !== uRNo) return false;
           return (
-            (oId && (u.orderId || u.refNo || "").trim().toLowerCase() === oId) ||
-            (rNo && (u.receiptNo || "").trim().toLowerCase() === rNo) ||
-            (regNo && feeHead && amt > 0 &&
-             uReg === regNo &&
-             (u.feeHead || "").trim().toLowerCase() === feeHead &&
-             Number(u.amount) === amt)
+            (oId && uOId === oId) ||
+            (rNo && uRNo === rNo) ||
+            (!oId && !rNo && regNo && feeHead && amt > 0 &&
+              uReg === regNo &&
+              (u.feeHead || "").trim().toLowerCase() === feeHead &&
+              Number(u.amount) === amt)
           );
         });
         if (existing) {
@@ -4472,7 +5120,7 @@ export default function FeeOperations() {
       const db = getTS(b).toDate ? getTS(b).toDate() : new Date(getTS(b));
       return db - da;
     });
-  }, [receipts, payments, semesterConfigs, studentLookup, eseRegistrations, eseFeePayments, photocopyApps, revaluationApps, reviewApps, examCellPayments, enquiriesList, userLookup]);
+  }, [receipts, payments, feeAuditRanges, studentLookup, eseRegistrations, eseFeePayments, photocopyApps, revaluationApps, reviewApps, examCellPayments, enquiriesList, userLookup]);
 
   // Smart Search Matcher for Receipts and Reports:
   // Resolves false-positive substring matches (e.g. searching candidate number "2026052" should ONLY show
@@ -4594,18 +5242,13 @@ export default function FeeOperations() {
 
   const reportAcademicYears = useMemo(() => {
     const set = new Set();
-    semesterConfigs.forEach(c => {
+    feeAuditRanges.forEach(c => {
       if (c.academicYear && typeof c.academicYear === "string" && c.academicYear.trim()) {
         set.add(c.academicYear.trim());
       }
     });
-    combinedReceiptList.forEach(r => {
-      if (r.academicYear && typeof r.academicYear === "string" && r.academicYear.trim()) {
-        set.add(r.academicYear.trim());
-      }
-    });
     return Array.from(set).sort().reverse();
-  }, [semesterConfigs, combinedReceiptList]);
+  }, [feeAuditRanges]);
 
   const reportHeadOptions = useMemo(() => {
     const set = new Set();
@@ -5244,9 +5887,12 @@ export default function FeeOperations() {
       const dateFormatted = formatExcelDate(pDate);
       const isGatewayMode = modeFormatted === "HDFC SmartGateway" || r.isOnline || !!r.rawRecord?.hdfcOrderId || r.isCoe;
       const nonGatewayRef = r.refNo || r.remarks || r.rawRecord?.refNo || r.rawRecord?.remarks;
-      const txnNo = isGatewayMode
+      const rawTxnNo = isGatewayMode
         ? (r.rawRecord?.orderId || r.orderId || r.rawRecord?.transactionId || r.rawRecord?.receiptNo || r.rawRecord?.gatewayResponse?.epgTxnId || r.id || "—")
         : (nonGatewayRef || "—");
+      const txnNo = isGatewayMode
+        ? String(rawTxnNo).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim()
+        : String(rawTxnNo).toUpperCase().trim();
       const amt = Number(r.amount) || 0;
 
       // Col 1: S.No
@@ -5487,6 +6133,63 @@ export default function FeeOperations() {
     showToast("Fee Headwise Collection Report exported successfully to Excel");
   };
 
+  const handleOpenFeeRangeModal = (existing = null) => {
+    if (existing) {
+      setEditFeeRangeId(existing.id);
+      setFeeRangeForm({
+        startDate: existing.startDate || "",
+        endDate: existing.endDate || "",
+        academicYear: existing.academicYear || "",
+      });
+    } else {
+      setEditFeeRangeId(null);
+      setFeeRangeForm({
+        startDate: "",
+        endDate: "",
+        academicYear: "",
+      });
+    }
+    setShowFeeRangeModal(true);
+  };
+
+  const handleSaveFeeRange = async () => {
+    const ay = (feeRangeForm.academicYear || "").trim();
+    if (!feeRangeForm.startDate || !feeRangeForm.endDate || !ay) {
+      showToast("Please enter Start Date, End Date, and Academic Year.", "error");
+      return;
+    }
+    if (new Date(feeRangeForm.endDate) < new Date(feeRangeForm.startDate)) {
+      showToast("End date cannot be before start date.", "error");
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        startDate: feeRangeForm.startDate,
+        endDate: feeRangeForm.endDate,
+        academicYear: ay,
+        updatedAt: serverTimestamp(),
+      };
+      if (editFeeRangeId) {
+        await updateDoc(doc(db, "fee_semester_config", editFeeRangeId), payload);
+        showToast("Fee Audit Range updated successfully.");
+      } else {
+        await addDoc(collection(db, "fee_semester_config"), {
+          ...payload,
+          createdAt: serverTimestamp(),
+        });
+        showToast("Fee Audit Range added successfully.");
+      }
+      setShowFeeRangeModal(false);
+      setEditFeeRangeId(null);
+    } catch (err) {
+      console.error("Save fee range error:", err);
+      showToast("Failed to save Fee Audit Range.", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const tabs = [
     { id: "structure", label: "Fee Structure", icon: Building2 },
     { id: "collect", label: "Collect Payment", icon: IndianRupee },
@@ -5494,6 +6197,7 @@ export default function FeeOperations() {
     { id: "concessions", label: "Concessions", icon: Percent },
     { id: "reports", label: "Reports", icon: BarChart3 },
     { id: "transport", label: "Transport Configuration", icon: Bus },
+    { id: "calendar", label: "Fee Range", icon: CalendarDays },
   ];
 
   return (
@@ -5627,13 +6331,14 @@ export default function FeeOperations() {
                       <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase border border-zinc-200">Sem</th>
                       <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase border border-zinc-200">Fee Head</th>
                       <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase border border-zinc-200">Quota</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase border border-zinc-200">Category</th>
                       <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-right border border-zinc-200">Amount</th>
                       <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-center border border-zinc-200">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-100">
                     {filteredFeeConfigs.length === 0 ? (
-                      <tr><td colSpan={9} className="px-4 py-10 text-center text-zinc-400 text-sm border border-zinc-200">{feeConfigs.length === 0 ? "No fee structures configured. Add your first fee entry." : "No entries match the selected filters."}</td></tr>
+                      <tr><td colSpan={10} className="px-4 py-10 text-center text-zinc-400 text-sm border border-zinc-200">{feeConfigs.length === 0 ? "No fee structures configured. Add your first fee entry." : "No entries match the selected filters."}</td></tr>
                     ) : groupedRows.flatMap((group) => {
                       const totalRows = group.yearGroups.reduce((s, yg) => s + yg.headGroups.reduce((h, hg) => h + hg.rows.length, 0), 0);
                       let batchRowIdx = 0;
@@ -5661,6 +6366,21 @@ export default function FeeOperations() {
                                 <td className="px-4 py-3 border border-zinc-200 align-middle" rowSpan={hg.rows.length}><span className="px-2 py-0.5 bg-blue-50 text-blue-700 rounded-lg text-[10px] font-bold">{hg.head}</span></td>
                               ) : null}
                               <td className="px-4 py-3 text-sm text-zinc-600 border border-zinc-200">{f.quota || "All"}</td>
+                              <td className="px-4 py-3 text-sm border border-zinc-200">
+                                {f.studentCategory && f.studentCategory.trim().toLowerCase() !== "all" ? (
+                                  <span className={`px-2 py-0.5 rounded-lg text-[10px] font-bold inline-block ${
+                                    f.studentCategory.toLowerCase().includes("lateral")
+                                      ? "bg-purple-50 text-purple-700 border border-purple-200"
+                                      : f.studentCategory.toLowerCase().includes("regular")
+                                      ? "bg-blue-50 text-blue-700 border border-blue-200"
+                                      : "bg-amber-50 text-amber-700 border border-amber-200"
+                                  }`}>
+                                    {f.studentCategory}
+                                  </span>
+                                ) : (
+                                  <span className="text-zinc-400 text-xs font-medium">All Categories</span>
+                                )}
+                              </td>
                               <td className="px-4 py-3 text-right text-sm font-black text-zinc-800 border border-zinc-200">₹{(f.amount || 0).toLocaleString()}</td>
                               <td className="px-4 py-3 text-center border border-zinc-200">
                                 <div className="flex gap-1 justify-center">
@@ -5814,12 +6534,19 @@ export default function FeeOperations() {
                   {studentFeeDetails ? (
                     <>
                       {/* Fee Summary Cards */}
-                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
+                      <div className={`grid grid-cols-2 ${studentFeeDetails.totalConcessions > 0 ? 'md:grid-cols-5' : 'md:grid-cols-4'} gap-3.5`}>
                         <div className="bg-white rounded-2xl shadow-sm border border-zinc-200 p-3.5 text-center">
                           <p className="text-[10px] text-zinc-400 uppercase font-bold tracking-wider">Total Degree Fee</p>
                           <p className="text-xl font-black text-zinc-800 mt-1">₹{studentFeeDetails.totalFees.toLocaleString()}</p>
                           <p className="text-[10px] text-zinc-400 font-semibold mt-0.5">Full Course</p>
                         </div>
+                        {studentFeeDetails.totalConcessions > 0 && (
+                          <div className="bg-white rounded-2xl shadow-sm border border-purple-200 bg-purple-50/20 p-3.5 text-center">
+                            <p className="text-[10px] text-purple-600 uppercase font-bold tracking-wider">Concession / Waiver</p>
+                            <p className="text-xl font-black text-purple-700 mt-1">₹{studentFeeDetails.totalConcessions.toLocaleString()}</p>
+                            <p className="text-[10px] text-purple-600/70 font-semibold mt-0.5">Approved</p>
+                          </div>
+                        )}
                         <div className="bg-white rounded-2xl shadow-sm border border-emerald-200 p-3.5 text-center">
                           <p className="text-[10px] text-emerald-500 uppercase font-bold tracking-wider">Paid So Far</p>
                           <p className="text-xl font-black text-emerald-600 mt-1">₹{studentFeeDetails.totalPaid.toLocaleString()}</p>
@@ -5836,6 +6563,37 @@ export default function FeeOperations() {
                           <p className="text-[10px] text-amber-600/70 font-semibold mt-0.5">All Years Total</p>
                         </div>
                       </div>
+
+                      {/* Concession Details Strip if Present */}
+                      {studentFeeDetails.totalConcessions > 0 && (
+                        <div className="p-3.5 bg-gradient-to-r from-purple-50 via-indigo-50 to-purple-50 border border-purple-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-sm">
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-8 h-8 rounded-xl bg-purple-600 text-white flex items-center justify-center shrink-0 font-bold">
+                              <Percent size={15} />
+                            </div>
+                            <div>
+                              <p className="text-xs font-black text-purple-950">
+                                Institutional Concession / Scholarship Applied: ₹{studentFeeDetails.totalConcessions.toLocaleString()}
+                              </p>
+                              <p className="text-[11px] text-purple-800 font-medium mt-0.5">
+                                Schemes: {studentFeeDetails.studentConcessions.map(c => `${c.type || 'Concession'}${c.feeHead ? ` — ${c.feeHead}` : ''}${c.academicYear && c.academicYear !== 'ALL' ? ` (${c.academicYear})` : ''}`).join(', ')}
+                              </p>
+                            </div>
+                          </div>
+                          {studentFeeDetails.studentConcessions.some(c => c.documentUrl) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const docC = studentFeeDetails.studentConcessions.find(c => c.documentUrl);
+                                setViewProofModal({ open: true, url: docC.documentUrl, name: docC.documentName || "Sanction Order", type: docC.documentType });
+                              }}
+                              className="px-3 py-1.5 bg-white border border-purple-200 text-purple-700 hover:bg-purple-100 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all w-fit shadow-xs"
+                            >
+                              <Paperclip size={13} /> View Attached Proof
+                            </button>
+                          )}
+                        </div>
+                      )}
 
                       {/* Pending Online Payment Detected Banner */}
                       {studentFeeDetails.pendingStudentPayments && studentFeeDetails.pendingStudentPayments.length > 0 && (
@@ -5925,20 +6683,24 @@ export default function FeeOperations() {
                                   // Calculate semester totals & payments
                                   let semTotal = 0;
                                   let semPaid = 0;
+                                  let semConcession = 0;
                                   semGroup.rows.forEach(r => {
                                     const headAmt = Number(r.amount) || 0;
                                     semTotal += headAmt;
                                     const headItem = studentFeeDetails.headBreakdown.find(h => h.id === r.id);
                                     semPaid += headItem ? Math.min(headAmt, headItem.paid) : 0;
+                                    semConcession += headItem ? Math.min(headAmt, headItem.concession || 0) : 0;
                                   });
-                                  const semRemaining = Math.max(0, semTotal - semPaid);
+                                  const semRemaining = Math.max(0, semTotal - semPaid - semConcession);
 
                                   const rows = semGroup.rows.map((cfg, idx) => {
                                     const headItem = studentFeeDetails.headBreakdown.find(h => h.id === cfg.id);
                                     const paidForThisHead = headItem ? headItem.paid : 0;
-                                    const remainingForThisHead = headItem ? headItem.due : Math.max(0, Number(cfg.amount) - paidForThisHead);
+                                    const concessionForThisHead = headItem ? (headItem.concession || 0) : 0;
+                                    const remainingForThisHead = headItem ? headItem.due : Math.max(0, Number(cfg.amount) - paidForThisHead - concessionForThisHead);
                                     const isFullyPaid = remainingForThisHead === 0;
-                                    const isPartiallyPaid = paidForThisHead > 0 && remainingForThisHead > 0;
+                                    const isWaivedFull = isFullyPaid && concessionForThisHead > 0;
+                                    const isPartiallyPaid = (paidForThisHead > 0 || concessionForThisHead > 0) && remainingForThisHead > 0;
 
                                     const showYear = isFirstYearRow && idx === 0;
                                     const showSem = idx === 0;
@@ -5974,12 +6736,22 @@ export default function FeeOperations() {
                                           {isFullyPaid ? (
                                             <div className="flex flex-col items-end gap-0.5">
                                               <span className="font-black text-[#120c7a]">₹{(Number(cfg.amount) || 0).toLocaleString()}</span>
-                                              <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-200">Paid</span>
+                                              {isWaivedFull ? (
+                                                <span className="inline-flex items-center gap-1 bg-purple-50 text-purple-700 text-[10px] font-bold px-2 py-0.5 rounded-full border border-purple-200">
+                                                  Waived{paidForThisHead > 0 ? ` (Paid ₹${paidForThisHead.toLocaleString()})` : ""}
+                                                </span>
+                                              ) : (
+                                                <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-200">Paid</span>
+                                              )}
                                             </div>
                                           ) : isPartiallyPaid ? (
                                             <div className="flex flex-col items-end gap-0.5">
                                               <span className="font-black text-amber-600">₹{remainingForThisHead.toLocaleString()} <span className="text-[9px] font-bold text-amber-600 uppercase">Due</span></span>
-                                              <span className="text-[9px] text-zinc-400 font-semibold">Total: ₹{(Number(cfg.amount) || 0).toLocaleString()} (Paid: ₹{paidForThisHead.toLocaleString()})</span>
+                                              <span className="text-[9px] text-zinc-400 font-semibold">
+                                                Total: ₹{(Number(cfg.amount) || 0).toLocaleString()}
+                                                {paidForThisHead > 0 ? ` (Paid: ₹${paidForThisHead.toLocaleString()})` : ""}
+                                                {concessionForThisHead > 0 ? ` (Waived: ₹${concessionForThisHead.toLocaleString()})` : ""}
+                                              </span>
                                             </div>
                                           ) : (
                                             <span>₹{(Number(cfg.amount) || 0).toLocaleString()}</span>
@@ -6006,7 +6778,8 @@ export default function FeeOperations() {
                                   if (semGroup.rows.length > 1) {
                                     yearRowIdx += 1;
                                     const isSemFullyPaid = semRemaining === 0;
-                                    const isSemPartiallyPaid = semPaid > 0 && semRemaining > 0;
+                                    const isSemWaivedFull = isSemFullyPaid && semConcession > 0;
+                                    const isSemPartiallyPaid = (semPaid > 0 || semConcession > 0) && semRemaining > 0;
                                     rows.push(
                                       <tr key={`sem-total-${yearGroup.key}-${semGroup.key}`} className="bg-blue-50/20">
                                         <td className="px-4 py-3 text-[10px] font-bold text-blue-600 text-right border border-zinc-200">Sem Total</td>
@@ -6015,12 +6788,20 @@ export default function FeeOperations() {
                                           {isSemFullyPaid ? (
                                             <div className="flex flex-col items-end gap-0.5">
                                               <span className="font-black text-emerald-700">₹{semTotal.toLocaleString()}</span>
-                                              <span className="text-emerald-600 text-[10px] font-bold">Paid</span>
+                                              {isSemWaivedFull ? (
+                                                <span className="text-purple-700 text-[10px] font-bold">Waived</span>
+                                              ) : (
+                                                <span className="text-emerald-600 text-[10px] font-bold">Paid</span>
+                                              )}
                                             </div>
                                           ) : isSemPartiallyPaid ? (
                                             <div className="flex flex-col items-end gap-0.5">
                                               <span className="font-black text-blue-700">₹{semRemaining.toLocaleString()} <span className="text-[9px] font-bold text-blue-600 uppercase">Due</span></span>
-                                              <span className="text-[9px] text-blue-400 font-semibold">Total: ₹{semTotal.toLocaleString()} (Paid: ₹{semPaid.toLocaleString()})</span>
+                                              <span className="text-[9px] text-blue-400 font-semibold">
+                                                Total: ₹{semTotal.toLocaleString()}
+                                                {semPaid > 0 ? ` (Paid: ₹${semPaid.toLocaleString()})` : ""}
+                                                {semConcession > 0 ? ` (Waived: ₹${semConcession.toLocaleString()})` : ""}
+                                              </span>
                                             </div>
                                           ) : (
                                             <span>₹{semTotal.toLocaleString()}</span>
@@ -6238,101 +7019,103 @@ export default function FeeOperations() {
                                   (p.remarks || "").toLowerCase().includes("netkampus")
                                 );
                                 return (
-                                <tr key={p.id || i} className="border-b border-zinc-50 hover:bg-zinc-50/50">
-                                  <td className="px-3 py-2.5 text-center">
-                                    {isPaid && !isNetkampus ? (
-                                      <input
-                                        type="checkbox"
-                                        checked={selectedHistoryPayments.includes(pKey)}
-                                        onChange={() => handleToggleSelectHistoryPayment(pKey)}
-                                        className="w-4 h-4 text-[#120c7a] rounded border-zinc-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
-                                        title="Select for Consolidated Print"
-                                      />
-                                    ) : null}
-                                  </td>
-                                  <td className="px-5 py-2.5 text-xs text-zinc-500 font-medium">
-                                    <span className="block">{
-                                      (() => {
-                                        const ts = p.paymentDate || p.createdAt || p.verifiedAt;
-                                        if (!ts) return "—";
+                                  <tr key={p.id || i} className="border-b border-zinc-50 hover:bg-zinc-50/50">
+                                    <td className="px-3 py-2.5 text-center">
+                                      {isPaid && !isNetkampus ? (
+                                        <input
+                                          type="checkbox"
+                                          checked={selectedHistoryPayments.includes(pKey)}
+                                          onChange={() => handleToggleSelectHistoryPayment(pKey)}
+                                          className="w-4 h-4 text-[#120c7a] rounded border-zinc-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
+                                          title="Select for Consolidated Print"
+                                        />
+                                      ) : null}
+                                    </td>
+                                    <td className="px-5 py-2.5 text-xs text-zinc-500 font-medium">
+                                      <span className="block">{
+                                        (() => {
+                                          const isGateway = p.isOnline || (p.mode || "").toLowerCase().includes("gateway") || Boolean(p.hdfcOrderId);
+                                          const ts = (isGateway && p.createdAt) ? p.createdAt : (p.paymentDate || p.createdAt || p.verifiedAt);
+                                          if (!ts) return "—";
+                                          const d = ts.toDate ? ts.toDate() : new Date(ts);
+                                          return isNaN(d.getTime()) ? "—" : d.toLocaleDateString('en-IN');
+                                        })()
+                                      }</span>
+                                      {(() => {
+                                        const isGateway = p.isOnline || (p.mode || "").toLowerCase().includes("gateway") || Boolean(p.hdfcOrderId);
+                                        const ts = (isGateway && p.createdAt) ? p.createdAt : (p.createdAt || p.paymentDate || p.verifiedAt);
+                                        if (!ts) return null;
                                         const d = ts.toDate ? ts.toDate() : new Date(ts);
-                                        return isNaN(d.getTime()) ? "—" : d.toLocaleDateString('en-IN');
-                                      })()
-                                    }</span>
-                                    {(() => {
-                                      const ts = p.createdAt || p.paymentDate || p.verifiedAt;
-                                      if (!ts) return null;
-                                      const d = ts.toDate ? ts.toDate() : new Date(ts);
-                                      if (isNaN(d.getTime())) return null;
-                                      return (
-                                        <span className="text-[10px] text-zinc-400 font-normal">
-                                          {d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
-                                        </span>
-                                      );
-                                    })()}
-                                  </td>
-                                  <td className="px-5 py-2.5 text-xs">
-                                    {isNetkampus ? (
-                                      <div>
-                                        <span className="px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-md text-[10px] font-black inline-block">
+                                        if (isNaN(d.getTime())) return null;
+                                        return (
+                                          <span className="text-[10px] text-zinc-400 font-normal">
+                                            {d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+                                          </span>
+                                        );
+                                      })()}
+                                    </td>
+                                    <td className="px-5 py-2.5 text-xs">
+                                      {isNetkampus ? (
+                                        <div>
+                                          <span className="px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-md text-[10px] font-black inline-block">
+                                            Settled by Netkampus
+                                          </span>
+                                          {(p.refNo || p.transactionId) && (
+                                            <span className="text-[10px] text-zinc-500 font-mono block mt-0.5 uppercase">
+                                              Txn: {String(p.refNo || p.transactionId).toUpperCase()}
+                                            </span>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => setReceiptModal({ open: true, payment: p })}
+                                            className="font-mono font-bold text-[#120c7a] hover:underline text-left block"
+                                            title="View / Print Receipt"
+                                          >
+                                            {normalizeStandardReceiptNo(p.receiptNo || p.orderId, p.academicYear, p.paymentDate || p.createdAt) || "—"}
+                                          </button>
+                                          {p.gatewayResponse?.rrn && (
+                                            <span className="text-[10px] text-zinc-400 font-mono">RRN: {p.gatewayResponse.rrn}</span>
+                                          )}
+                                          {p.refNo && (p.mode || "").toLowerCase() !== "gateway" && (
+                                            <span className="text-[10px] text-zinc-500 font-mono block uppercase">Ref: {String(p.refNo).toUpperCase()}</span>
+                                          )}
+                                          {p._source === "Application" && (
+                                            <span className="text-[9px] font-bold text-blue-500 block">Application</span>
+                                          )}
+                                        </>
+                                      )}
+                                    </td>
+                                    <td className="px-5 py-2.5"><span className="px-2 py-0.5 bg-blue-50 text-blue-700 rounded-lg text-[9px] font-bold">{p.feeHead}</span></td>
+                                    <td className="px-5 py-2.5 text-center text-xs">
+                                      {isNetkampus ? (
+                                        <span className="px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-md text-[10px] font-bold">
                                           Settled by Netkampus
                                         </span>
-                                        {(p.refNo || p.transactionId) && (
-                                          <span className="text-[10px] text-zinc-500 font-mono block mt-0.5">
-                                            Txn: {p.refNo || p.transactionId}
-                                          </span>
-                                        )}
-                                      </div>
-                                    ) : (
-                                      <>
+                                      ) : (
+                                        <span className="capitalize text-zinc-500">{p.mode ? p.mode : (p.status ? "Online" : "—")}</span>
+                                      )}
+                                    </td>
+                                    <td className="px-5 py-2.5 text-right font-bold text-xs text-emerald-600">₹{(p.chargedAmount || p.amount || 0).toLocaleString()}</td>
+                                    <td className="px-5 py-2.5 text-center">
+                                      {isNetkampus ? (
+                                        <span className="text-[10px] text-zinc-400 font-medium bg-zinc-100 px-2 py-0.5 rounded border border-zinc-200" title="Prior settlement imported from Netkampus — no ERP bill generated">
+                                          Prior Record
+                                        </span>
+                                      ) : (
                                         <button
                                           type="button"
                                           onClick={() => setReceiptModal({ open: true, payment: p })}
-                                          className="font-mono font-bold text-[#120c7a] hover:underline text-left block"
-                                          title="View / Print Receipt"
+                                          className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-[#120c7a] font-bold rounded-lg text-[10px] transition-all inline-flex items-center gap-1 shadow-2xs border border-blue-200"
+                                          title="View & Print Official Receipt"
                                         >
-                                          {normalizeStandardReceiptNo(p.receiptNo || p.orderId, p.academicYear, p.paymentDate || p.createdAt) || "—"}
+                                          <Download size={11} /> Receipt
                                         </button>
-                                        {p.gatewayResponse?.rrn && (
-                                          <span className="text-[10px] text-zinc-400 font-mono">RRN: {p.gatewayResponse.rrn}</span>
-                                        )}
-                                        {p.refNo && (p.mode || "").toLowerCase() !== "gateway" && (
-                                          <span className="text-[10px] text-zinc-500 font-mono block">Ref: {p.refNo}</span>
-                                        )}
-                                        {p._source === "Application" && (
-                                          <span className="text-[9px] font-bold text-blue-500 block">Application</span>
-                                        )}
-                                      </>
-                                    )}
-                                  </td>
-                                  <td className="px-5 py-2.5"><span className="px-2 py-0.5 bg-blue-50 text-blue-700 rounded-lg text-[9px] font-bold">{p.feeHead}</span></td>
-                                  <td className="px-5 py-2.5 text-center text-xs">
-                                    {isNetkampus ? (
-                                      <span className="px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-md text-[10px] font-bold">
-                                        Settled by Netkampus
-                                      </span>
-                                    ) : (
-                                      <span className="capitalize text-zinc-500">{p.mode ? p.mode : (p.status ? "Online" : "—")}</span>
-                                    )}
-                                  </td>
-                                  <td className="px-5 py-2.5 text-right font-bold text-xs text-emerald-600">₹{(p.chargedAmount || p.amount || 0).toLocaleString()}</td>
-                                  <td className="px-5 py-2.5 text-center">
-                                    {isNetkampus ? (
-                                      <span className="text-[10px] text-zinc-400 font-medium bg-zinc-100 px-2 py-0.5 rounded border border-zinc-200" title="Prior settlement imported from Netkampus — no ERP bill generated">
-                                        Prior Record
-                                      </span>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        onClick={() => setReceiptModal({ open: true, payment: p })}
-                                        className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-[#120c7a] font-bold rounded-lg text-[10px] transition-all inline-flex items-center gap-1 shadow-2xs border border-blue-200"
-                                        title="View & Print Official Receipt"
-                                      >
-                                        <Download size={11} /> Receipt
-                                      </button>
-                                    )}
-                                  </td>
-                                </tr>
+                                      )}
+                                    </td>
+                                  </tr>
                                 );
                               })}
                             </tbody>
@@ -6457,7 +7240,23 @@ export default function FeeOperations() {
                         <td className="px-4 py-3 text-center">
                           <div className="flex gap-1 justify-center">
                             <button
-                              onClick={() => setReceiptModal({ open: true, payment: r })}
+                              onClick={() => {
+                                const rawOId = String(r.orderId || r.refNo || "").trim();
+                                const cleanOId = rawOId.replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim();
+                                const cleanRec = String(r.receiptNo || "").trim().toLowerCase();
+                                const matchedPayment = payments.find(p => {
+                                  const pClean = String(p.orderId || p.id || p.hdfcOrderId || "").replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim();
+                                  const pCleanRec = String(p.receiptNo || "").trim().toLowerCase();
+                                  if (cleanOId && pClean && cleanOId === pClean) return true;
+                                  if (cleanRec && pCleanRec && cleanRec === pCleanRec) return true;
+                                  return false;
+                                });
+                                const resolvedOrderId = cleanOId || (matchedPayment?.orderId ? String(matchedPayment.orderId).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim() : String(r.orderId || "").toUpperCase().trim());
+                                const enrichedPayment = matchedPayment
+                                  ? { ...r, ...matchedPayment, orderId: resolvedOrderId, receiptNo: r.receiptNo || matchedPayment.receiptNo, createdAt: matchedPayment.createdAt || r.createdAt, paymentDate: matchedPayment.createdAt || r.paymentDate, rawRecord: matchedPayment }
+                                  : { ...r, orderId: resolvedOrderId };
+                                setReceiptModal({ open: true, payment: enrichedPayment });
+                              }}
                               className="p-1.5 hover:bg-blue-50 rounded-lg text-zinc-400 hover:text-[#120c7a]"
                               title="Print Receipt"
                             >
@@ -6487,7 +7286,14 @@ export default function FeeOperations() {
         {tab === "concessions" && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-xs font-bold text-zinc-500">{concessions.length} concessions • ₹{concessions.filter(c => c.status === "approved").reduce((s, c) => s + (c.amount || 0), 0).toLocaleString()} approved</p>
+              <div>
+                <h3 className="font-bold text-zinc-800 flex items-center gap-2">
+                  <Percent size={18} className="text-[#120c7a]" /> Fee Concessions & Scholarships
+                </h3>
+                <p className="text-xs font-bold text-zinc-500 mt-0.5">
+                  {concessions.length} total • ₹{concessions.filter(c => c.status === "approved" || !c.status).reduce((s, c) => s + (Number(c.amount) || 0), 0).toLocaleString()} approved concessions
+                </p>
+              </div>
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
@@ -6497,35 +7303,129 @@ export default function FeeOperations() {
                   <Landmark size={14} className="text-amber-300" />
                   <span>Direct Scholarship Settlement (FG / PMSS)</span>
                 </button>
-                <button onClick={() => { setConcessionForm({ studentId: "", studentName: "", examNumber: "", type: "Merit", amount: "", percentage: "", validTill: "", status: "pending", remarks: "" }); setShowConcessionModal(true); }}
-                  className="px-4 py-2 bg-[#120c7a] text-white text-xs font-bold rounded-xl hover:bg-blue-900 flex items-center gap-1.5 shadow-lg shadow-[#120c7a]/20">
+                <button
+                  onClick={() => {
+                    setEditConcessionId(null);
+                    setConcessionForm(INITIAL_CONCESSION_FORM);
+                    setConcessionSearchQuery("");
+                    setShowConcessionModal(true);
+                  }}
+                  className="px-4 py-2 bg-[#120c7a] text-white text-xs font-bold rounded-xl hover:bg-blue-900 flex items-center gap-1.5 shadow-lg shadow-[#120c7a]/20 cursor-pointer"
+                >
                   <Plus size={14} /> Apply Concession
                 </button>
               </div>
             </div>
             <div className="bg-white rounded-2xl shadow-sm border border-zinc-200 overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full text-left">
+                <table className="w-full text-left" style={{ borderCollapse: 'collapse' }}>
                   <thead>
                     <tr className="bg-zinc-50 border-b border-zinc-200">
-                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase">Student</th>
-                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase">Type</th>
-                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-right">Amount</th>
-                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-center">Valid Till</th>
-                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-center">Status</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase border border-zinc-200">Student</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase border border-zinc-200">Dept & Batch</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase border border-zinc-200">Concession Type</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-right border border-zinc-200">Amount</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-center border border-zinc-200">Valid Academic Year</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-center border border-zinc-200">Proof Doc</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-center border border-zinc-200">Status</th>
+                      <th className="px-4 py-3 text-[10px] font-bold text-zinc-400 uppercase text-center border border-zinc-200">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-100">
                     {concessions.length === 0 ? (
-                      <tr><td colSpan={5} className="px-4 py-10 text-center text-zinc-400 text-sm">No concessions applied</td></tr>
+                      <tr><td colSpan={8} className="px-4 py-10 text-center text-zinc-400 text-sm border border-zinc-200">No concessions applied</td></tr>
                     ) : concessions.map((c, i) => (
                       <tr key={c.id || i} className="hover:bg-zinc-50/50 transition-colors">
-                        <td className="px-4 py-3"><p className="text-sm font-medium text-zinc-700">{c.studentName}</p><p className="text-[9px] text-zinc-400">{c.examNumber}</p></td>
-                        <td className="px-4 py-3"><span className="px-2 py-0.5 bg-purple-50 text-purple-700 rounded-lg text-[9px] font-bold">{c.type}</span></td>
-                        <td className="px-4 py-3 text-right font-black text-sm text-zinc-800">₹{(c.amount || 0).toLocaleString()}{c.percentage ? ` (${c.percentage}%)` : ''}</td>
-                        <td className="px-4 py-3 text-center text-xs text-zinc-500">{c.validTill?.toDate?.()?.toLocaleDateString('en-IN') || '—'}</td>
-                        <td className="px-4 py-3 text-center">
-                          <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${c.status === 'approved' ? 'bg-emerald-50 text-emerald-700' : c.status === 'rejected' ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-700'}`}>{c.status}</span>
+                        <td className="px-4 py-3 border border-zinc-200">
+                          <p className="text-sm font-bold text-zinc-800">{c.studentName || c.name || "—"}</p>
+                          <p className="text-[10px] font-mono font-bold text-[#120c7a]">{c.regNo || c.examNumber || c.applicationNo || "—"}</p>
+                        </td>
+                        <td className="px-4 py-3 text-xs text-zinc-600 border border-zinc-200">
+                          <p className="font-semibold text-zinc-700">{displayDept(c.department) || "—"}</p>
+                          <p className="text-[10px] text-zinc-400">{c.programme || ""} {c.batch ? `• Batch ${c.batch}` : ""}</p>
+                        </td>
+                        <td className="px-4 py-3 border border-zinc-200">
+                          <span className="px-2.5 py-1 bg-purple-50 text-purple-700 rounded-lg text-[10px] font-bold border border-purple-200 inline-block">
+                            {c.type}
+                          </span>
+                          {c.feeHead && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {String(c.feeHead).split(",").map((fh, idx) => (
+                                <span key={idx} className="px-2 py-0.5 bg-indigo-50 text-[#120c7a] rounded-md text-[10px] font-bold border border-indigo-200 inline-block">
+                                  {fh.trim()}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right font-black text-sm text-zinc-800 border border-zinc-200">
+                          ₹{(Number(c.amount) || 0).toLocaleString()}
+                          {c.percentage ? <span className="text-[10px] font-bold text-purple-600 block">({c.percentage}%)</span> : null}
+                        </td>
+                        <td className="px-4 py-3 text-center text-xs font-semibold text-zinc-600 border border-zinc-200">
+                          {(() => {
+                            if (c.academicYear === "ALL" || (!c.academicYear && (!c.academicYears || c.academicYears.length === 0))) {
+                              return (
+                                <span className="px-2.5 py-1 bg-blue-50 text-blue-700 rounded-lg text-[10px] font-bold border border-blue-200 inline-block shadow-2xs">
+                                  All Years (Full Degree)
+                                </span>
+                              );
+                            }
+                            const years = Array.isArray(c.academicYears) && c.academicYears.length > 0
+                              ? c.academicYears
+                              : (c.academicYear ? c.academicYear.split(",").map(s => s.trim()).filter(Boolean) : []);
+                            return (
+                              <div className="flex flex-wrap items-center justify-center gap-1 max-w-[200px] mx-auto">
+                                {years.map((y, idx) => (
+                                  <span key={idx} className="px-2 py-0.5 bg-purple-50 text-purple-700 rounded-md text-[10px] font-bold border border-purple-200 whitespace-nowrap">
+                                    {y}
+                                  </span>
+                                ))}
+                              </div>
+                            );
+                          })()}
+                        </td>
+                        <td className="px-4 py-3 text-center border border-zinc-200">
+                          {c.documentUrl ? (
+                            <button
+                              type="button"
+                              onClick={() => setViewProofModal({ open: true, url: c.documentUrl, name: c.documentName || "Proof Document", type: c.documentType })}
+                              className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold rounded-lg border border-blue-200 inline-flex items-center gap-1 transition-all cursor-pointer shadow-2xs"
+                              title={`View ${c.documentName || 'Proof Document'} (${(c.documentSize ? (c.documentSize / 1024).toFixed(1) : '<30')} KB)`}
+                            >
+                              <Paperclip size={12} />
+                              <span>View Proof</span>
+                            </button>
+                          ) : (
+                            <span className="text-zinc-300 text-xs">—</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-center border border-zinc-200">
+                          <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold border uppercase ${c.status === 'approved' || !c.status ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : c.status === 'rejected' ? 'bg-red-50 text-red-700 border-red-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
+                            {c.status === 'pending' ? 'Pending Principal' : (c.status || 'approved')}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-center border border-zinc-200">
+                          <div className="flex items-center justify-center gap-1">
+                            {!(c.status === "approved" || !c.status) && (
+                              <button
+                                type="button"
+                                onClick={() => handleEditConcession(c)}
+                                title="Edit Concession"
+                                className="p-1.5 hover:bg-blue-50 text-zinc-400 hover:text-blue-600 rounded-lg border border-transparent hover:border-blue-200 transition-all cursor-pointer"
+                              >
+                                <Edit3 size={14} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteConcession(c.id)}
+                              title="Delete Concession"
+                              className="p-1.5 hover:bg-red-50 text-zinc-400 hover:text-red-600 rounded-lg border border-transparent hover:border-red-200 transition-all"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -6564,8 +7464,8 @@ export default function FeeOperations() {
                 type="button"
                 onClick={() => setReportAccountFilter("ALL")}
                 className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${reportAccountFilter === "ALL"
-                    ? "bg-[#120c7a] text-white shadow-md shadow-[#120c7a]/20"
-                    : "text-zinc-600 hover:text-zinc-900 hover:bg-white/60"
+                  ? "bg-[#120c7a] text-white shadow-md shadow-[#120c7a]/20"
+                  : "text-zinc-600 hover:text-zinc-900 hover:bg-white/60"
                   }`}
               >
                 <span>🏢 All Accounts (Consolidated)</span>
@@ -6578,8 +7478,8 @@ export default function FeeOperations() {
                 type="button"
                 onClick={() => setReportAccountFilter("76980")}
                 className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${reportAccountFilter === "76980"
-                    ? "bg-indigo-700 text-white shadow-md shadow-indigo-700/20"
-                    : "text-zinc-600 hover:text-zinc-900 hover:bg-white/60"
+                  ? "bg-indigo-700 text-white shadow-md shadow-indigo-700/20"
+                  : "text-zinc-600 hover:text-zinc-900 hover:bg-white/60"
                   }`}
               >
                 <span>🏛️ College Account (#76980)</span>
@@ -6592,8 +7492,8 @@ export default function FeeOperations() {
                 type="button"
                 onClick={() => setReportAccountFilter("76983")}
                 className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${reportAccountFilter === "76983"
-                    ? "bg-amber-600 text-white shadow-md shadow-amber-600/20"
-                    : "text-zinc-600 hover:text-zinc-900 hover:bg-white/60"
+                  ? "bg-amber-600 text-white shadow-md shadow-amber-600/20"
+                  : "text-zinc-600 hover:text-zinc-900 hover:bg-white/60"
                   }`}
               >
                 <span>🎓 Exam Cell Account (#76983)</span>
@@ -6857,7 +7757,31 @@ export default function FeeOperations() {
                             </td>
                             <td className="px-4 py-3 text-center">
                               <button
-                                onClick={() => setReceiptModal({ open: true, payment: r.rawRecord || r })}
+                                onClick={() => {
+                                  const rawOId = String(r.orderId || r.refNo || r.rawOrderId || "").trim();
+                                  const cleanOId = rawOId.replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim();
+                                  const cleanRec = String(r.receiptNo || r.rawReceiptNo || "").trim().toLowerCase();
+                                  const origPay = payments.find(p => {
+                                    const pClean = String(p.orderId || p.id || p.hdfcOrderId || "").replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim();
+                                    const pCleanRec = String(p.receiptNo || "").trim().toLowerCase();
+                                    if (cleanOId && pClean && cleanOId === pClean) return true;
+                                    if (cleanRec && pCleanRec && cleanRec === pCleanRec) return true;
+                                    return false;
+                                  });
+                                  const resolvedOrderId = cleanOId || (origPay?.orderId ? String(origPay.orderId).replace(/^7698[0-9]-/i, "").replace(/[-_]\d+$/i, "").toUpperCase().trim() : String(r.orderId || "").toUpperCase().trim());
+                                  const enriched = origPay
+                                    ? {
+                                        ...(r.rawRecord || r),
+                                        ...origPay,
+                                        orderId: resolvedOrderId,
+                                        receiptNo: r.receiptNo || origPay.receiptNo,
+                                        createdAt: origPay.createdAt || r.paymentDate,
+                                        paymentDate: origPay.createdAt || r.paymentDate,
+                                        rawRecord: origPay
+                                      }
+                                    : { ...(r.rawRecord || r), orderId: resolvedOrderId };
+                                  setReceiptModal({ open: true, payment: enriched });
+                                }}
                                 className="p-1 text-zinc-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
                                 title="View Receipt"
                               >
@@ -6934,6 +7858,170 @@ export default function FeeOperations() {
                     ))}
                   </tbody>
                 </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "calendar" && (
+          <div className="space-y-4">
+            <div className="bg-white rounded-2xl border border-zinc-200/80 shadow-sm overflow-hidden">
+              <div className="px-6 py-4 border-b border-zinc-100 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-bold text-zinc-800 flex items-center gap-2">
+                    <CalendarDays size={18} className="text-[#120c7a]" />
+                    Fee Audit Academic Year Range
+                  </h3>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Audit-only date ranges for Fee Reports &amp; Collection Analytics. Payments are mapped to these Academic Years strictly by <strong>Date of Payment</strong> (Student Fee Portal &amp; Collect Payment continue to follow the Semester Range).
+                  </p>
+                </div>
+                <button
+                  onClick={() => handleOpenFeeRangeModal(null)}
+                  className="px-4 py-2 bg-[#120c7a] text-white text-xs font-bold rounded-xl hover:bg-blue-900 transition-all flex items-center gap-1.5"
+                >
+                  <Plus size={14} /> Add Fee Range
+                </button>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead className="bg-zinc-50/80 border-b border-zinc-100 text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
+                    <tr>
+                      <th className="px-4 py-3">Academic Year</th>
+                      <th className="px-4 py-3">Start Date</th>
+                      <th className="px-4 py-3">End Date</th>
+                      <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3 text-center">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100">
+                    {feeAuditRanges.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-10 text-center text-zinc-400 text-sm">
+                          No Fee Audit Ranges configured yet. Click &ldquo;Add Fee Range&rdquo; to set a Start Date, End Date, and Academic Year for auditing reports.
+                        </td>
+                      </tr>
+                    ) : [...feeAuditRanges].sort((a, b) => String(b.startDate || "").localeCompare(String(a.startDate || ""))).map(cfg => {
+                      const today = new Date();
+                      today.setHours(0, 0, 0, 0);
+                      const sDate = cfg.startDate ? new Date(`${cfg.startDate}T00:00:00`) : null;
+                      const eDate = cfg.endDate ? new Date(`${cfg.endDate}T23:59:59`) : null;
+                      const isActiveNow = sDate && eDate && today >= sDate && today <= eDate;
+                      const isUpcoming = sDate && today < sDate;
+                      return (
+                        <tr key={cfg.id} className="hover:bg-zinc-50/50 transition-colors">
+                          <td className="px-4 py-3">
+                            <span className="px-2.5 py-1 rounded-lg bg-blue-50 text-[#120c7a] border border-blue-200 text-xs font-black">
+                              {cfg.academicYear || "—"}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-xs font-mono text-zinc-700">{cfg.startDate || "—"}</td>
+                          <td className="px-4 py-3 text-xs font-mono text-zinc-700">{cfg.endDate || "—"}</td>
+                          <td className="px-4 py-3">
+                            {isActiveNow ? (
+                              <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold">
+                                Active Today
+                              </span>
+                            ) : isUpcoming ? (
+                              <span className="px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200 text-[11px] font-bold">
+                                Upcoming
+                              </span>
+                            ) : (
+                              <span className="px-2.5 py-0.5 rounded-full bg-zinc-100 text-zinc-500 border border-zinc-200 text-[11px] font-bold">
+                                Past / Closed
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-center">
+                            <div className="flex gap-1 justify-center">
+                              <button
+                                onClick={() => handleOpenFeeRangeModal(cfg)}
+                                className="p-1.5 hover:bg-blue-50 rounded-lg text-zinc-400 hover:text-blue-600"
+                                title="Edit Fee Range"
+                              >
+                                <Edit3 size={14} />
+                              </button>
+                              <button
+                                onClick={async () => {
+                                  try {
+                                    await deleteDoc(doc(db, "fee_semester_config", cfg.id));
+                                    showToast("Fee Audit Range deleted.");
+                                  } catch (e) {
+                                    showToast("Error deleting Fee Audit Range", "error");
+                                  }
+                                }}
+                                className="p-1.5 hover:bg-red-50 rounded-lg text-zinc-400 hover:text-red-600"
+                                title="Delete Fee Range"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Fee Audit Academic Year Range Modal */}
+        {showFeeRangeModal && (
+          <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-center justify-center p-4" onClick={() => setShowFeeRangeModal(false)}>
+            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden border border-zinc-200" onClick={e => e.stopPropagation()}>
+              <div className="px-6 py-4 border-b border-zinc-100 flex items-center justify-between">
+                <div>
+                  <h3 className="font-bold text-zinc-800">{editFeeRangeId ? "Edit Fee Audit Range" : "Add Fee Audit Range"}</h3>
+                  <p className="text-[11px] text-zinc-500">Maps payments by Date of Payment for Fee Reports &amp; Auditing</p>
+                </div>
+                <button onClick={() => setShowFeeRangeModal(false)} className="p-2 hover:bg-zinc-100 rounded-xl"><X size={18} /></button>
+              </div>
+              <div className="p-6 space-y-4">
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Start Date *</label>
+                    <input
+                      type="date"
+                      value={feeRangeForm.startDate}
+                      onChange={e => setFeeRangeForm({ ...feeRangeForm, startDate: e.target.value })}
+                      className="w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-medium"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">End Date *</label>
+                    <input
+                      type="date"
+                      value={feeRangeForm.endDate}
+                      onChange={e => setFeeRangeForm({ ...feeRangeForm, endDate: e.target.value })}
+                      className="w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-medium"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Academic Year *</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. 2026-2027"
+                    value={feeRangeForm.academicYear}
+                    onChange={e => setFeeRangeForm({ ...feeRangeForm, academicYear: e.target.value })}
+                    className="w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-bold"
+                  />
+                </div>
+              </div>
+              <div className="px-6 py-4 border-t border-zinc-100 flex justify-end gap-3">
+                <button onClick={() => setShowFeeRangeModal(false)} className="px-5 py-2.5 text-sm font-bold text-zinc-500 hover:bg-zinc-100 rounded-xl">Cancel</button>
+                <button
+                  onClick={handleSaveFeeRange}
+                  disabled={saving}
+                  className="px-6 py-2.5 bg-[#120c7a] text-white text-sm font-bold rounded-xl hover:bg-blue-900 disabled:opacity-50 flex items-center gap-2"
+                >
+                  {saving ? <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-white" /> : <CheckCircle2 size={16} />}
+                  {editFeeRangeId ? "Update Range" : "Save Range"}
+                </button>
               </div>
             </div>
           </div>
@@ -7100,68 +8188,446 @@ export default function FeeOperations() {
 
         {/* Concession Modal */}
         {showConcessionModal && (
-          <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-center justify-center p-4" onClick={() => setShowConcessionModal(false)}>
-            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg" onClick={e => e.stopPropagation()}>
-              <div className="px-6 py-4 border-b border-zinc-100 flex items-center justify-between">
-                <h3 className="font-bold text-zinc-800">Apply Concession</h3>
-                <button onClick={() => setShowConcessionModal(false)} className="p-2 hover:bg-zinc-100 rounded-xl"><X size={18} /></button>
-              </div>
-              <div className="p-6 space-y-4">
-                <div>
-                  <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Student</label>
-                  <input value={concessionForm.studentName} onChange={e => {
-                    setConcessionForm({ ...concessionForm, studentName: e.target.value });
-                    const found = students.find(s => s.studentName?.toLowerCase() === e.target.value.toLowerCase());
-                    if (found) setConcessionForm(prev => ({ ...prev, studentName: found.studentName, examNumber: found.examNumber, studentId: found.id }));
-                  }} list="studentList"
-                    className="w-full px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-medium" placeholder="Type student name" />
-                  <datalist id="studentList">{students.map(s => <option key={s.id} value={s.studentName} />)}</datalist>
-                </div>
-                <div className="grid grid-cols-2 gap-4">
+          <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4 overflow-y-auto" onClick={() => setShowConcessionModal(false)}>
+            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-3xl my-6 overflow-hidden border border-zinc-200" onClick={e => e.stopPropagation()}>
+              <div className="px-7 py-4 border-b border-zinc-100 flex items-center justify-between bg-zinc-50/70">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center font-bold shadow-2xs">
+                    <Percent size={18} />
+                  </div>
                   <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Concession Type</label>
-                    <select value={concessionForm.type} onChange={e => setConcessionForm({ ...concessionForm, type: e.target.value })}
-                      className="w-full px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-medium">
-                      <option value="Merit">Merit</option>
-                      <option value="SC/ST">SC/ST</option>
-                      <option value="OBC">OBC</option>
-                      <option value="EWS">EWS</option>
-                      <option value="Staff">Staff</option>
-                      <option value="Sibling">Sibling</option>
-                      <option value="Sports">Sports</option>
-                      <option value="Income">Income Based</option>
-                      <option value="Alumni">Alumni</option>
-                      <option value="Scholarship">Government Scholarship</option>
+                    <h3 className="font-bold text-zinc-900 text-base">{editConcessionId ? "Edit Fee Concession" : "Apply Fee Concession"}</h3>
+                    <p className="text-[11px] text-zinc-500">Institutional Scholarship &amp; Concession Sanction</p>
+                  </div>
+                </div>
+                <button onClick={() => setShowConcessionModal(false)} className="p-2 hover:bg-zinc-200/60 rounded-xl text-zinc-400 hover:text-zinc-700 transition-colors cursor-pointer"><X size={18} /></button>
+              </div>
+
+              <div className="p-7 space-y-5 max-h-[80vh] overflow-y-auto">
+                {/* Student Selection Section */}
+                <div>
+                  <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1.5">
+                    Student Register / Application Number *
+                  </label>
+                  {!concessionForm.studentName ? (
+                    <div className="relative">
+                      <div className="relative">
+                        <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400" />
+                        <input
+                          value={concessionSearchQuery}
+                          onChange={e => setConcessionSearchQuery(e.target.value)}
+                          placeholder="Type register number, application no, or student name..."
+                          className="w-full pl-10 pr-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600 text-sm font-medium"
+                        />
+                      </div>
+                      {concessionSearchQuery && filteredConcessionStudents.length > 0 && (
+                        <div className="absolute left-0 right-0 top-full mt-1.5 bg-white border border-zinc-200 rounded-2xl shadow-xl z-50 max-h-56 overflow-y-auto p-1.5 space-y-1">
+                          {filteredConcessionStudents.map(s => (
+                            <button
+                              key={s.id || s.uid}
+                              type="button"
+                              onClick={() => handleSelectConcessionStudent(s)}
+                              className="w-full text-left p-2.5 hover:bg-purple-50/70 rounded-xl flex items-center justify-between text-xs transition-colors"
+                            >
+                              <div className="min-w-0 pr-2">
+                                <p className="font-bold text-zinc-800 truncate">{s.displayName || s.studentName}</p>
+                                <p className="text-[10px] text-zinc-400 font-mono">{s.regNo || s.examNumber || s.applicationNo || "No Reg No"}</p>
+                              </div>
+                              <span className="text-[10px] font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded border border-purple-200 shrink-0">
+                                {s.programme || "UG"} • Batch {s.batch || "—"}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {concessionSearchQuery && filteredConcessionStudents.length === 0 && (
+                        <p className="text-xs text-zinc-400 text-center py-2 mt-1">No matching student found.</p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-3.5 bg-purple-50/60 border border-purple-200/80 rounded-2xl flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-purple-700 text-white flex items-center justify-center font-bold text-sm shrink-0 shadow-sm">
+                          {(concessionForm.studentName || "S").charAt(0).toUpperCase()}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="font-bold text-sm text-zinc-900 truncate">{concessionForm.studentName}</p>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-xs text-zinc-500">
+                            <span className="font-mono font-bold text-purple-800 bg-white px-2 py-0.5 rounded border border-purple-200 text-[11px]">
+                              {concessionForm.regNo || concessionForm.examNumber || concessionForm.applicationNo || "—"}
+                            </span>
+                            <span>•</span>
+                            <span className="text-zinc-600 truncate">{concessionForm.department || concessionForm.programme || "—"}</span>
+                            <span>•</span>
+                            <span className="font-semibold text-zinc-700">Batch {concessionForm.batch || "—"}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleClearConcessionStudent}
+                        className="p-1.5 text-zinc-400 hover:text-red-600 hover:bg-white rounded-lg transition-all shrink-0 cursor-pointer"
+                        title="Change student"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Concession Type, Amount & Percentage Row */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1.5">Concession Type *</label>
+                    <select
+                      value={concessionForm.type}
+                      onChange={e => setConcessionForm({ ...concessionForm, type: e.target.value })}
+                      className="w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600 text-sm font-medium"
+                    >
+                      {CONCESSION_TYPES.map(t => (
+                        <option key={t} value={t}>{t}</option>
+                      ))}
                     </select>
                   </div>
+
                   <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Amount (₹)</label>
-                    <input value={concessionForm.amount} onChange={e => setConcessionForm({ ...concessionForm, amount: e.target.value })} type="number"
-                      className="w-full px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-medium" />
+                    <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1.5">Concession Amount (₹)</label>
+                    <div className="relative">
+                      <IndianRupee size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+                      <input
+                        value={concessionForm.amount}
+                        onChange={e => setConcessionForm({ ...concessionForm, amount: e.target.value })}
+                        type="number"
+                        placeholder="e.g. 25000"
+                        className="w-full pl-8 pr-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600 text-sm font-medium"
+                      />
+                    </div>
                   </div>
+
                   <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Or Percentage (%)</label>
-                    <input value={concessionForm.percentage} onChange={e => setConcessionForm({ ...concessionForm, percentage: e.target.value })} type="number"
-                      className="w-full px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-medium" />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Valid Till</label>
-                    <input value={concessionForm.validTill} onChange={e => setConcessionForm({ ...concessionForm, validTill: e.target.value })} type="date"
-                      className="w-full px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-medium" />
+                    <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1.5">Or Percentage (%)</label>
+                    <div className="relative">
+                      <Percent size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+                      <input
+                        value={concessionForm.percentage}
+                        onChange={e => {
+                          const val = e.target.value;
+                          const pct = Number(val);
+                          let nextAmount = concessionForm.amount;
+                          if (val && pct > 0 && concessionForm.feeHeads?.length > 0) {
+                            const selectedTotal = concessionStudentFeeHeads
+                              .filter(fh => concessionForm.feeHeads.some(uh => normHead(uh) === normHead(fh.head)))
+                              .reduce((s, fh) => s + (fh.totalAmount || 0), 0);
+                            if (selectedTotal > 0) {
+                              nextAmount = String(Math.round((selectedTotal * pct) / 100));
+                            }
+                          }
+                          setConcessionForm({ ...concessionForm, percentage: val, amount: nextAmount });
+                        }}
+                        type="number"
+                        max="100"
+                        min="0"
+                        placeholder="e.g. 50"
+                        className="w-full pl-8 pr-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600 text-sm font-medium"
+                      />
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Remarks</label>
-                  <textarea value={concessionForm.remarks} onChange={e => setConcessionForm({ ...concessionForm, remarks: e.target.value })} rows={2}
-                    className="w-full px-4 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-blue-100 focus:border-[#120c7a] text-sm font-medium" />
+
+                {/* Full-Width Multi-Select Applicable Academic Years */}
+                <div className="p-4 bg-zinc-50/80 border border-zinc-200/80 rounded-2xl space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <label className="text-[10px] font-bold text-zinc-600 uppercase tracking-wider block">
+                        Applicable Academic Years *
+                      </label>
+                      <p className="text-[11px] text-zinc-400">Select one or more academic years where this concession applies</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSelectAllConcessionYears}
+                      className="text-xs font-bold text-purple-700 hover:text-purple-900 bg-purple-50 hover:bg-purple-100 px-3 py-1 rounded-lg border border-purple-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {(() => {
+                        const yearsList = concessionBatchAcademicYears.length > 0 ? concessionBatchAcademicYears : ["2024-2025", "2025-2026", "2026-2027", "2027-2028"];
+                        const isAll = yearsList.every(y => (concessionForm.academicYears || []).some(x => isAcademicYearMatch(x, y)));
+                        return isAll ? "Deselect All" : "Select All";
+                      })()}
+                    </button>
+                  </div>
+
+                  {/* Multi-Select Year Checkboxes / Chips */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    {(() => {
+                      const yearsList = concessionBatchAcademicYears.length > 0 ? concessionBatchAcademicYears : ["2024-2025", "2025-2026", "2026-2027", "2027-2028"];
+                      return yearsList.map((ay, idx) => {
+                        const isSelected = (concessionForm.academicYears || []).some(y => isAcademicYearMatch(y, ay));
+                        return (
+                          <button
+                            key={ay}
+                            type="button"
+                            onClick={() => handleToggleConcessionYear(ay)}
+                            className={`px-3.5 py-2.5 rounded-xl text-xs font-bold border transition-all flex items-center justify-between gap-2 cursor-pointer text-left ${
+                              isSelected
+                                ? "bg-purple-600 text-white border-purple-600 shadow-sm shadow-purple-600/20"
+                                : "bg-white hover:bg-purple-50/40 text-zinc-700 border-zinc-200 hover:border-purple-200"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <span className="block whitespace-nowrap">{ay}</span>
+                              <span className={`text-[10px] font-medium block ${isSelected ? "text-purple-100" : "text-zinc-400"}`}>
+                                Year {idx + 1}
+                              </span>
+                            </div>
+                            <div className={`w-4 h-4 rounded-md flex items-center justify-center shrink-0 border ${
+                              isSelected ? "bg-white text-purple-700 border-white" : "border-zinc-300 bg-zinc-50"
+                            }`}>
+                              {isSelected && <Check size={12} strokeWidth={3} />}
+                            </div>
+                          </button>
+                        );
+                      });
+                    })()}
+                  </div>
+
+                  {/* Helper summary notice */}
+                  <div className="text-[11px] font-medium">
+                    {concessionForm.academicYears && concessionForm.academicYears.length > 0 ? (
+                      <span className="text-purple-700 font-semibold flex items-center gap-1.5">
+                        <CheckCircle2 size={13} className="shrink-0" />
+                        <span>Concession strictly applies only to: {concessionForm.academicYears.join(", ")}</span>
+                      </span>
+                    ) : (
+                      <span className="text-red-500 font-semibold flex items-center gap-1.5">
+                        <span>⚠ Please select at least one academic year.</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Student Applicable Fee Heads Selection */}
+                {concessionForm.studentName && (
+                  <div className="p-4 bg-indigo-50/40 border border-indigo-200/80 rounded-2xl space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <label className="text-[10px] font-bold text-indigo-900 uppercase tracking-wider block">
+                          Applicable Fee Heads *
+                        </label>
+                        <p className="text-[11px] text-zinc-500">
+                          Choose which fee head(s) of {concessionForm.studentName} this concession applies to
+                        </p>
+                      </div>
+                      {concessionStudentFeeHeads.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleSelectAllConcessionFeeHeads}
+                          className="text-xs font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 px-3 py-1 rounded-lg border border-indigo-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          {concessionStudentFeeHeads.every(fh => (concessionForm.feeHeads || []).some(uh => normHead(uh) === normHead(fh.head)))
+                            ? "Deselect All"
+                            : "Select All"}
+                        </button>
+                      )}
+                    </div>
+
+                    {concessionStudentFeeHeads.length === 0 ? (
+                      <div className="p-3 bg-white border border-zinc-200 rounded-xl text-xs text-zinc-500 text-center">
+                        No configured fee heads found for {concessionForm.programme || "this student"} ({concessionForm.batch || "selected years"}).
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        {concessionStudentFeeHeads.map(fh => {
+                          const isSelected = (concessionForm.feeHeads || []).some(uh => normHead(uh) === normHead(fh.head));
+                          return (
+                            <button
+                              key={fh.head}
+                              type="button"
+                              onClick={() => handleToggleConcessionFeeHead(fh.head)}
+                              className={`px-3.5 py-2.5 rounded-xl text-xs font-bold border transition-all flex items-center justify-between gap-2 cursor-pointer text-left ${
+                                isSelected
+                                  ? "bg-[#120c7a] text-white border-[#120c7a] shadow-sm shadow-[#120c7a]/20"
+                                  : "bg-white hover:bg-indigo-50/50 text-zinc-800 border-zinc-200 hover:border-indigo-300"
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <span className="block truncate">{fh.head}</span>
+                                <span className={`text-[10px] font-medium block mt-0.5 ${isSelected ? "text-indigo-200" : "text-zinc-500"}`}>
+                                  ₹{fh.totalAmount.toLocaleString()}
+                                  {fh.years.length > 0 ? ` • ${fh.years.length} yr${fh.years.length > 1 ? "s" : ""}` : ""}
+                                </span>
+                              </div>
+                              <div className={`w-4 h-4 rounded-md flex items-center justify-center shrink-0 border ${
+                                isSelected ? "bg-white text-[#120c7a] border-white" : "border-zinc-300 bg-zinc-50"
+                              }`}>
+                                {isSelected && <Check size={12} strokeWidth={3} />}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {concessionStudentFeeHeads.length > 0 && (
+                      <div className="text-[11px] font-medium">
+                        {concessionForm.feeHeads && concessionForm.feeHeads.length > 0 ? (
+                          <span className="text-[#120c7a] font-semibold flex items-center gap-1.5">
+                            <CheckCircle2 size={13} className="shrink-0" />
+                            <span>
+                              Selected Head(s): {concessionForm.feeHeads.join(", ")} (Configured Total: ₹
+                              {concessionStudentFeeHeads
+                                .filter(fh => concessionForm.feeHeads.some(uh => normHead(uh) === normHead(fh.head)))
+                                .reduce((s, fh) => s + (fh.totalAmount || 0), 0)
+                                .toLocaleString()})
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-red-500 font-semibold flex items-center gap-1.5">
+                            <span>⚠ Please select at least one fee head for this concession.</span>
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Proof Upload & Remarks Side-by-Side */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {/* Document Upload Section (Strictly < 30 KB) */}
+                  <div className="flex flex-col">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">
+                        Proof Document (Max 30 KB)
+                      </label>
+                      <span className="text-[10px] font-semibold text-zinc-400">PDF, PNG, JPG</span>
+                    </div>
+
+                    {concessionForm.documentUrl ? (
+                      <div className="flex-1 flex items-center justify-between p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl">
+                        <div className="flex items-center gap-2.5 min-w-0 pr-2">
+                          <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                            <FileText size={16} />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-emerald-950 truncate">{concessionForm.documentName || "Proof Document"}</p>
+                            <span className="text-[10px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-mono font-bold inline-block mt-0.5">
+                              {(concessionForm.documentSize ? (concessionForm.documentSize / 1024).toFixed(1) : '<30')} KB
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setViewProofModal({ open: true, url: concessionForm.documentUrl, name: concessionForm.documentName || "Proof Document", type: concessionForm.documentType })}
+                            className="px-2.5 py-1 text-xs font-bold text-emerald-700 hover:bg-emerald-100 rounded-lg transition-all cursor-pointer"
+                          >
+                            View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConcessionForm(prev => ({ ...prev, documentUrl: "", documentName: "", documentSize: 0, documentType: "" }))}
+                            className="p-1 text-zinc-400 hover:text-red-600 rounded-lg hover:bg-white transition-all cursor-pointer"
+                            title="Remove document"
+                          >
+                            <X size={15} />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <label className="flex-1 border-2 border-dashed border-zinc-200 hover:border-purple-300 bg-zinc-50/70 hover:bg-purple-50/20 rounded-2xl p-4 flex flex-col items-center justify-center text-center cursor-pointer transition-all min-h-[96px]">
+                        <UploadCloud size={22} className="text-zinc-400 mb-1.5 shrink-0" />
+                        <span className="block text-xs font-bold text-zinc-700">Click to upload sanction order / proof</span>
+                        <span className="block text-[10px] text-zinc-400 mt-1">Strict file limit: Maximum 30 KB</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,application/pdf"
+                          onChange={handleConcessionDocUpload}
+                          className="hidden"
+                        />
+                      </label>
+                    )}
+                  </div>
+
+                  {/* Remarks */}
+                  <div className="flex flex-col">
+                    <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1.5">Remarks &amp; Sanction Notes</label>
+                    <textarea
+                      value={concessionForm.remarks}
+                      onChange={e => setConcessionForm({ ...concessionForm, remarks: e.target.value })}
+                      rows={3}
+                      placeholder="Enter approval reference, sanction order no, or remarks..."
+                      className="flex-1 w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-2xl outline-none focus:ring-4 focus:ring-purple-100 focus:border-purple-600 text-sm font-medium resize-none min-h-[96px]"
+                    />
+                  </div>
                 </div>
               </div>
-              <div className="px-6 py-4 border-t border-zinc-100 flex justify-end gap-3">
-                <button onClick={() => setShowConcessionModal(false)} className="px-5 py-2.5 text-sm font-bold text-zinc-500 hover:bg-zinc-100 rounded-xl">Cancel</button>
-                <button onClick={handleSaveConcession} disabled={saving || !concessionForm.studentName}
-                  className="px-6 py-2.5 bg-[#120c7a] text-white text-sm font-bold rounded-xl hover:bg-blue-900 disabled:opacity-50 flex items-center gap-2">
-                  {saving ? <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-white" /> : <BadgeCheck size={16} />}
-                  Apply Concession
+
+              <div className="px-7 py-4 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3 bg-zinc-50/60">
+                <span className="text-xs text-zinc-500 font-medium whitespace-nowrap">
+                  Status: <span className="font-bold text-amber-600">Pending Principal Approval</span>
+                </span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowConcessionModal(false)}
+                    className="px-4 py-2 text-xs font-bold text-zinc-600 hover:bg-zinc-200/70 rounded-xl transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveConcession}
+                    disabled={saving || !concessionForm.studentName || (!concessionForm.amount && !concessionForm.percentage)}
+                    className="px-5 py-2.5 bg-[#120c7a] text-white text-xs font-bold rounded-xl hover:bg-blue-900 disabled:opacity-50 flex items-center gap-2 shadow-md shadow-[#120c7a]/20 cursor-pointer whitespace-nowrap"
+                  >
+                    {saving ? <div className="animate-spin rounded-full h-3.5 w-3.5 border-b-2 border-white" /> : <BadgeCheck size={15} />}
+                    <span>{editConcessionId ? "Update Concession" : "Submit for Principal Approval"}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* View Proof Document Modal */}
+        {viewProofModal.open && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[110] flex items-center justify-center p-4" onClick={() => setViewProofModal({ open: false, url: "", name: "", type: "" })}>
+            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
+              <div className="px-6 py-4 border-b border-zinc-100 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <FileText size={18} className="text-[#120c7a]" />
+                  <h3 className="font-bold text-zinc-800 text-sm truncate max-w-md">{viewProofModal.name || "Proof Document"}</h3>
+                </div>
+                <div className="flex items-center gap-2">
+                  {viewProofModal.url && (
+                    <a
+                      href={viewProofModal.url}
+                      download={viewProofModal.name || "Proof_Document"}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-xl text-xs font-bold flex items-center gap-1 transition-all"
+                    >
+                      <Download size={13} /> Download
+                    </a>
+                  )}
+                  <button onClick={() => setViewProofModal({ open: false, url: "", name: "", type: "" })} className="p-2 hover:bg-zinc-100 rounded-xl text-zinc-400 hover:text-zinc-600">
+                    <X size={18} />
+                  </button>
+                </div>
+              </div>
+              <div className="p-4 flex-1 overflow-auto bg-zinc-100/50 flex items-center justify-center min-h-[300px]">
+                {viewProofModal.url?.startsWith("data:application/pdf") || viewProofModal.type?.includes("pdf") ? (
+                  <iframe src={viewProofModal.url} title="Document Preview" className="w-full h-[65vh] rounded-xl border border-zinc-200 bg-white" />
+                ) : (
+                  <img src={viewProofModal.url} alt="Proof Document" className="max-h-[65vh] max-w-full object-contain rounded-xl shadow-sm border border-zinc-200 bg-white" />
+                )}
+              </div>
+              <div className="px-6 py-3 border-t border-zinc-100 bg-zinc-50/50 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setViewProofModal({ open: false, url: "", name: "", type: "" })}
+                  className="px-4 py-2 bg-zinc-200 hover:bg-zinc-300 text-zinc-700 text-xs font-bold rounded-xl transition-all cursor-pointer"
+                >
+                  Close
                 </button>
               </div>
             </div>
@@ -7341,11 +8807,10 @@ export default function FeeOperations() {
               <button
                 type="button"
                 onClick={() => setOpeningDuesTab("template")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${
-                  openingDuesTab === "template"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${openingDuesTab === "template"
                     ? "border-amber-600 text-amber-800 bg-white shadow-sm"
                     : "border-transparent text-zinc-500 hover:text-zinc-800"
-                }`}
+                  }`}
               >
                 <Download size={14} />
                 <span>1. Download Excel Template</span>
@@ -7354,11 +8819,10 @@ export default function FeeOperations() {
               <button
                 type="button"
                 onClick={() => setOpeningDuesTab("upload")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${
-                  openingDuesTab === "upload" || openingDuesTab === "preview"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${openingDuesTab === "upload" || openingDuesTab === "preview"
                     ? "border-amber-600 text-amber-800 bg-white shadow-sm"
                     : "border-transparent text-zinc-500 hover:text-zinc-800"
-                }`}
+                  }`}
               >
                 <Upload size={14} />
                 <span>2. Upload Filled Excel</span>
@@ -7372,11 +8836,10 @@ export default function FeeOperations() {
               <button
                 type="button"
                 onClick={() => setOpeningDuesTab("view")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${
-                  openingDuesTab === "view"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${openingDuesTab === "view"
                     ? "border-amber-600 text-amber-800 bg-white shadow-sm"
                     : "border-transparent text-zinc-500 hover:text-zinc-800"
-                }`}
+                  }`}
               >
                 <FileText size={14} />
                 <span>3. View Uploaded Arrears</span>
@@ -7763,11 +9226,10 @@ export default function FeeOperations() {
               <button
                 type="button"
                 onClick={() => setNetkampusTab("template")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${
-                  netkampusTab === "template"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${netkampusTab === "template"
                     ? "border-purple-700 text-purple-900 bg-white shadow-sm"
                     : "border-transparent text-zinc-500 hover:text-zinc-800"
-                }`}
+                  }`}
               >
                 <Download size={14} />
                 <span>1. Download Excel Template</span>
@@ -7776,11 +9238,10 @@ export default function FeeOperations() {
               <button
                 type="button"
                 onClick={() => setNetkampusTab("upload")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${
-                  netkampusTab === "upload" || netkampusTab === "preview"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${netkampusTab === "upload" || netkampusTab === "preview"
                     ? "border-purple-700 text-purple-900 bg-white shadow-sm"
                     : "border-transparent text-zinc-500 hover:text-zinc-800"
-                }`}
+                  }`}
               >
                 <Upload size={14} />
                 <span>2. Upload Filled Excel</span>
@@ -7794,11 +9255,10 @@ export default function FeeOperations() {
               <button
                 type="button"
                 onClick={() => setNetkampusTab("view")}
-                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${
-                  netkampusTab === "view"
+                className={`px-4 py-2.5 text-xs font-bold rounded-t-xl transition-all border-b-2 flex items-center gap-2 cursor-pointer ${netkampusTab === "view"
                     ? "border-purple-700 text-purple-900 bg-white shadow-sm"
                     : "border-transparent text-zinc-500 hover:text-zinc-800"
-                }`}
+                  }`}
               >
                 <FileText size={14} />
                 <span>3. View Netkampus Settlements</span>
@@ -8228,12 +9688,12 @@ export default function FeeOperations() {
           return (selectedStudent && matchesStudentRecord(selectedStudent, p))
             ? selectedStudent
             : (students.find(s =>
-                (p.examNumber && (s.regNo === p.examNumber || s.examNumber === p.examNumber || s.rollNo === p.examNumber)) ||
-                (p.regNo && (s.regNo === p.regNo || s.examNumber === p.regNo)) ||
-                (p.studentId && (s.id === p.studentId || s.uid === p.studentId)) ||
-                (p.uid && (s.id === p.uid || s.uid === p.uid)) ||
-                (p.studentEmail && s.email && s.email.toLowerCase() === p.studentEmail.toLowerCase())
-              ) || selectedStudent || studentFeeDetails?.student);
+              (p.examNumber && (s.regNo === p.examNumber || s.examNumber === p.examNumber || s.rollNo === p.examNumber)) ||
+              (p.regNo && (s.regNo === p.regNo || s.examNumber === p.regNo)) ||
+              (p.studentId && (s.id === p.studentId || s.uid === p.studentId)) ||
+              (p.uid && (s.id === p.uid || s.uid === p.uid)) ||
+              (p.studentEmail && s.email && s.email.toLowerCase() === p.studentEmail.toLowerCase())
+            ) || selectedStudent || studentFeeDetails?.student);
         })()}
       />
 

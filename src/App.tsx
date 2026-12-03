@@ -135,6 +135,8 @@ import TransportConfig from "./pages/TransportConfig";
 import TransportCoordinator from "./pages/TransportCoordinator";
 import PrincipalTransportApproval from "./pages/PrincipalTransportApproval";
 import StudentTransport from "./pages/student/Transport";
+import Survey from "./pages/Survey";
+import StudentSurveys from "./pages/student/Surveys";
 
 function RootRedirect() {
   const [role, setRole] = useState(null);
@@ -206,6 +208,7 @@ export default function App() {
         <Route path="/fee/control" element={<ProtectedRoute><FeeControl /></ProtectedRoute>} />
         {/* New Pages */}
         <Route path="/attendance" element={<ProtectedRoute><Attendance /></ProtectedRoute>} />
+        <Route path="/survey" element={<ProtectedRoute><Survey /></ProtectedRoute>} />
         <Route path="/course-enrolment" element={<ProtectedRoute><CourseEnrolment /></ProtectedRoute>} />
         <Route path="/admissions/enquiries" element={<ProtectedRoute><AdmissionEnquiries /></ProtectedRoute>} />
         <Route path="/admissions/confirm" element={<ProtectedRoute><AdmissionConfirmation /></ProtectedRoute>} />
@@ -351,6 +354,7 @@ export default function App() {
         <Route path="/student/photocopy-problem" element={<ProtectedRoute><StudentLayout title="Photocopy Problem"><StudentPhotocopyProblem /></StudentLayout></ProtectedRoute>} />
         <Route path="/student/revaluation" element={<ProtectedRoute><StudentLayout title="Revaluation"><StudentRevaluation /></StudentLayout></ProtectedRoute>} />
         <Route path="/student/review" element={<ProtectedRoute><StudentLayout title="Review"><StudentReview /></StudentLayout></ProtectedRoute>} />
+        <Route path="/student/surveys" element={<ProtectedRoute><StudentLayout title="Surveys"><StudentSurveys /></StudentLayout></ProtectedRoute>} />
         <Route path="/student/resource-hub" element={<ProtectedRoute><StudentResourceHub /></ProtectedRoute>} />
 
         {/* Redirects */}
