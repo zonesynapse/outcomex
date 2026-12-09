@@ -488,11 +488,12 @@ export default function PoAttainment() {
                      return tb - ta;
                    });
                    const internalChildren = children.filter(c => !c.isUniversity && !c.isIndirect);
-                   const directChildren = internalChildren.length > 0 ? internalChildren : children;
-                   if (directChildren.length === 0) return;
+                   const uniChild = children.find(c => c.isUniversity);
+                   if (internalChildren.length === 0 && !uniChild) return;
 
+                   const allDirectChildren = [...internalChildren, ...(uniChild ? [uniChild] : [])];
                    const allCoKeysSet = new Set();
-                   directChildren.forEach(child => {
+                   allDirectChildren.forEach(child => {
                      Object.keys(child.data.co_max_marks || {}).forEach(k => allCoKeysSet.add(k.toUpperCase()));
                      Object.values(child.data.students || {}).forEach(marks => {
                        Object.keys(marks || {}).forEach(k => {
@@ -508,52 +509,99 @@ export default function PoAttainment() {
 
                    const mergedStudentMarks = {};
                    const mergedMaxMarks = {};
-                   directChildren.forEach(child => {
+                   const perStudentIMax = {};
+                   const assessedPerCo = {};
+                   const nonPerStudentQCos = new Set();
+
+                   internalChildren.forEach(child => {
                      const childCoMax = child.data.co_max_marks || {};
-                     Object.entries(child.data.co_max_marks || {}).forEach(([co, max]) => {
-                       const coKey = co.toUpperCase();
-                       mergedMaxMarks[coKey] = (mergedMaxMarks[coKey] || 0) + Number(max || 0);
-                     });
+                     const isPerStudentQ = child.data?._meta?.practical_eval_mode === 'per_student_q';
+                     if (!isPerStudentQ) {
+                       Object.entries(childCoMax).forEach(([co, max]) => {
+                         const coKey = co.toUpperCase();
+                         if (Number(max || 0) > 0) nonPerStudentQCos.add(coKey);
+                         mergedMaxMarks[coKey] = (mergedMaxMarks[coKey] || 0) + Number(max || 0);
+                       });
+                     }
                      Object.entries(child.data.students || {}).forEach(([studentId, marks]) => {
                        if (!mergedStudentMarks[studentId]) mergedStudentMarks[studentId] = {};
+                       if (!perStudentIMax[studentId]) perStudentIMax[studentId] = {};
+                       if (!assessedPerCo[studentId]) assessedPerCo[studentId] = {};
+
                        Object.entries(marks || {}).forEach(([co, mark]) => {
+                         if (!/^CO\d+/i.test(co)) return;
                          const coKey = co.toUpperCase();
-                         const cMax = Number(childCoMax[co] || childCoMax[coKey] || 0);
+                         const cMax = Number(marks._coMax?.[co] || marks._coMax?.[coKey] || childCoMax[co] || childCoMax[coKey] || 0);
                          const numMark = Number(mark || 0);
                          const clampedMark = (cMax > 0 && numMark > cMax) ? cMax : numMark;
                          mergedStudentMarks[studentId][coKey] = (mergedStudentMarks[studentId][coKey] || 0) + clampedMark;
+                         assessedPerCo[studentId][coKey] = true;
+                         if (isPerStudentQ) {
+                           perStudentIMax[studentId][coKey] = (perStudentIMax[studentId][coKey] || 0) + cMax;
+                         }
                        });
+                       if (isPerStudentQ && marks?.absent) {
+                         Object.entries(childCoMax).forEach(([co, max]) => {
+                           if (/^CO\d+/i.test(co)) {
+                             const coKey = co.toUpperCase();
+                             assessedPerCo[studentId][coKey] = true;
+                             perStudentIMax[studentId][coKey] = (perStudentIMax[studentId][coKey] || 0) + Number(max || 0);
+                           }
+                         });
+                       }
                      });
                    });
+
+                   const allStudentIds = Array.from(new Set([
+                     ...Object.keys(mergedStudentMarks),
+                     ...Object.keys(uniChild?.data?.students || {})
+                   ]));
+
+                   const pSplit = summaryData.percentageSplit || { internal: 100, university: 0 };
+                   const hasUni = !!uniChild && Number(pSplit.university || 0) > 0;
+                   const pctI = internalChildren.length === 0 ? 0 : (hasUni ? (Number(pSplit.internal || 0) / 100) : 1);
+                   const pctU = hasUni ? (internalChildren.length === 0 ? 1 : (Number(pSplit.university || 0) / 100)) : 0;
 
                    const coAttLevels = {};
                    const cutoff = summaryData.cutoff !== undefined && summaryData.cutoff !== "" ? Number(summaryData.cutoff) : 50;
 
-                    coKeys.forEach(co => {
-                      const coKey = co.toUpperCase();
-                      let totalMaxMark = mergedMaxMarks[coKey] || 0;
-                      let countGE = 0;
-                      let countLess = 0;
+                   coKeys.forEach(co => {
+                     const coKey = co.toUpperCase();
+                     const hasGeneralExamForCo = nonPerStudentQCos.has(coKey) || !!uniChild;
+                     const eligibleStudents = hasGeneralExamForCo
+                       ? allStudentIds
+                       : allStudentIds.filter(sid => assessedPerCo[sid]?.[coKey]);
 
-                      // If co_max_marks has 0 for this CO but students have marks, derive max from data
-                      if (totalMaxMark === 0) {
-                        const maxMark = Math.max(0, ...Object.values(mergedStudentMarks).map(m => Number(m[coKey] || 0)));
-                        if (maxMark > 0) totalMaxMark = maxMark;
-                      }
+                     const observedIMax = Math.max(0, ...allStudentIds.map(sid => Number(mergedStudentMarks[sid]?.[coKey] || 0)));
+                     const uStuds = uniChild?.data?.students || {};
+                     const uMaxMap = uniChild?.data?.co_max_marks || {};
+                     let um = Number(uMaxMap[coKey] ?? uMaxMap[co] ?? 0);
+                     const observedUMax = Math.max(0, ...Object.values(uStuds).map(s => Number(s?.[coKey] ?? s?.[co] ?? 0)));
+                     if (um <= 1 || (observedUMax > 0 && um < observedUMax)) {
+                       if (observedUMax <= 50) um = 50;
+                       else if (observedUMax <= 100) um = 100;
+                       else um = Math.ceil(observedUMax);
+                     }
 
-                      Object.values(mergedStudentMarks).forEach(studentMarks => {
-                        const mark = studentMarks[coKey] || 0;
-                        if (totalMaxMark > 0) {
-                         const perc = (mark / totalMaxMark) * 100;
-                         if (perc >= cutoff) {
-                           countGE++;
-                         } else {
-                           countLess++;
-                         }
+                     let countGE = 0;
+                     eligibleStudents.forEach(sid => {
+                       const iv = Number(mergedStudentMarks[sid]?.[coKey] || 0);
+                       let im = Number(mergedMaxMarks[coKey] || 0) + Number(perStudentIMax[sid]?.[coKey] || 0);
+                       if (im <= 1 || (observedIMax > 0 && im < observedIMax && !perStudentIMax[sid]?.[coKey])) {
+                         if (observedIMax <= 20.5) im = 20;
+                         else if (observedIMax <= 25) im = 25;
+                         else if (observedIMax <= 50) im = 50;
+                         else if (observedIMax <= 100) im = 100;
+                         else im = Math.ceil(observedIMax);
                        }
+                       const uv = Number(uStuds[sid]?.[coKey] ?? uStuds[sid]?.[co] ?? 0);
+                       const iv_pct = im > 0 ? (iv / im) * 100 : 0;
+                       const uv_pct = um > 0 ? (uv / um) * 100 : 0;
+                       const perc = Math.min(100, Math.max(0, (iv_pct * pctI) + (uv_pct * pctU)));
+                       if (perc >= cutoff) countGE++;
                      });
 
-                     const totalStudents = Object.keys(mergedStudentMarks).length;
+                     const totalStudents = eligibleStudents.length;
                      const percentage = totalStudents > 0 ? (countGE / totalStudents) * 100 : 0;
                      const thresholdsToUse = summaryData.thresholds && summaryData.thresholds.length > 0 ? summaryData.thresholds : [
                        { level: 3, min: 71, max: 100 },
@@ -608,10 +656,11 @@ export default function PoAttainment() {
 
                        coKeys.forEach(co => {
                          const mc = summaryItem.co_counts?.[co] || summaryItem.co_counts?.[co.toUpperCase()] || summaryItem.co_counts?.[co.toLowerCase()] || 0;
-                         const grade = (mc / totalPIs) * 100 >= 66 ? 3 : (mc / totalPIs) * 100 >= 33 ? 2 : (mc / totalPIs) * 100 >= 1 ? 1 : 0;
+                         const piPct = totalPIs > 0 ? (mc / totalPIs) * 100 : 0;
+                         const grade = piPct >= 66 ? 3 : piPct >= 33 ? 2 : piPct >= 1 ? 1 : 0;
                          
-                         if (grade > 0 && finalCoLevels[co] > 0) {
-                           sumContrib += (grade * finalCoLevels[co]) / 3;
+                         if (grade > 0) {
+                           sumContrib += (grade * (Number(finalCoLevels[co]) || 0)) / 3;
                            countContrib++;
                          }
                        });

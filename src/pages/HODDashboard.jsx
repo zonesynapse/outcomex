@@ -5053,9 +5053,29 @@ export default function HODDashboard() {
     return "Good evening";
   }, []);
 
+  const [feedbackSurveyModalOpen, setFeedbackSurveyModalOpen] = useState(false);
+  const [feedbackSurveyCount, setFeedbackSurveyCount] = useState(0);
+
+  useEffect(() => {
+    const q = query(collection(db, "surveys"), where("surveyType", "==", "feedback"));
+    const unsub = onSnapshot(q, (snap) => {
+      const defClean = String(hodDepartment || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      let count = 0;
+      snap.forEach((d) => {
+        const sDept = String(d.data()?.department || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        if (!defClean || !sDept || sDept === "all" || sDept.includes(defClean) || defClean.includes(sDept)) {
+          count++;
+        }
+      });
+      setFeedbackSurveyCount(count);
+    });
+    return () => unsub();
+  }, [hodDepartment]);
+
   const statsCards = [
     { key: "sectionAllotment", label: "Section Allotment", value: approvedStudentsList.length, icon: Users, color: "amber", onClick: () => setSectionAllotmentPopup({ open: true }) },
     { key: "studentStrength", label: "Student Strength", value: Object.values(batchStrength).reduce((s, b) => s + b.sectionAssigned, 0), icon: GraduationCap, color: "blue", onClick: () => setBatchStrengthModal({ open: true }) },
+    { key: "feedbackSurveys", label: "Feedback Surveys", value: feedbackSurveyCount, icon: ClipboardList, color: "violet", onClick: () => setFeedbackSurveyModalOpen(true) },
     { key: "today", label: "Reviewed Today", value: reviewedToday, icon: TrendingUp, color: "emerald" },
     { key: "week", label: "This Week", value: reviewedThisWeek, icon: BarChart3, color: "violet" },
     { key: "total", label: "Total QP Tasks", value: tasks.length + reviewedThisWeek, icon: BookOpen, color: "indigo" },
@@ -5143,7 +5163,7 @@ export default function HODDashboard() {
         </div>
 
         {/* Stats */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4 mb-8">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-4 mb-8">
           {statsCards.map((s) => {
             const c = colorMap[s.color];
             const Icon = s.icon;
@@ -7576,16 +7596,29 @@ export default function HODDashboard() {
             </div>
           )}
         </div>
-
-        {/* ═══ Student Course Feedback Surveys (Create 1-Time + View Subject-wise Anonymous Data) ═══ */}
-        <FeedbackSurveyManager
-          canCreate={true}
-          canViewResponses={true}
-          defaultProgramme={hodProgramme || ""}
-          defaultDepartment={hodDepartment || ""}
-          roleLabel="HOD"
-        />
       </div>
+
+      {/* ═══ Feedback Surveys Popup Window ═══ */}
+      {feedbackSurveyModalOpen && (
+        <div
+          className="fixed inset-0 bg-black/60 z-[185] flex items-center justify-center p-3 sm:p-6 backdrop-blur-sm"
+          onClick={() => setFeedbackSurveyModalOpen(false)}
+        >
+          <div
+            className="relative bg-white rounded-3xl w-full max-w-6xl max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <FeedbackSurveyManager
+              canCreate={true}
+              canViewResponses={true}
+              defaultProgramme={hodProgramme || ""}
+              defaultDepartment={hodDepartment || ""}
+              roleLabel="HOD"
+              onClose={() => setFeedbackSurveyModalOpen(false)}
+            />
+          </div>
+        </div>
+      )}
 
       {/* ═══ Attendance Detail Modal ═══ */}
       {detailModal.open && (

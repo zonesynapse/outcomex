@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
+import * as XLSX from "xlsx";
 import Layout from "../components/Layout";
 import { auth, db } from "../firebase";
 import { doc, onSnapshot, updateDoc, getDoc } from "firebase/firestore";
@@ -30,6 +31,7 @@ import {
   Search,
   Calendar,
   ChevronRight,
+  Download,
 } from "lucide-react";
 
 export default function SeatManagement() {
@@ -243,6 +245,100 @@ export default function SeatManagement() {
       return idA.localeCompare(idB, undefined, { numeric: true, sensitivity: "base" });
     });
   }, [enquiries, selectedDeptModal, yearRanges, selectedAcademicYear, deptStudentSearch]);
+
+  const exportDepartmentStudentsExcel = (dept, customList = null) => {
+    const list = Array.isArray(customList)
+      ? customList
+      : enquiries
+          .filter(
+            (enq) =>
+              enq.status === "Approved" &&
+              enq.department === dept &&
+              resolveRecordAcademicYear(enq, yearRanges) === selectedAcademicYear,
+          )
+          .sort((a, b) => {
+            const idA = String(a.admissionNo || a.applicationNo || a.studentName || "");
+            const idB = String(b.admissionNo || b.applicationNo || b.studentName || "");
+            return idA.localeCompare(idB, undefined, { numeric: true, sensitivity: "base" });
+          });
+
+    if (list.length === 0) {
+      alert(`No approved students found for ${dept} in ${selectedAcademicYear}.`);
+      return;
+    }
+
+    const rows = list.map((enq, idx) => {
+      const fullName =
+        [enq.firstName, enq.lastName].filter(Boolean).join(" ").trim() ||
+        enq.studentName ||
+        enq.name ||
+        "";
+      const address =
+        enq.permanentAddress ||
+        enq.presentAddress ||
+        enq.address ||
+        [enq.presentHouseNo, enq.presentStreet, enq.presentLocality, enq.presentCity]
+          .filter(Boolean)
+          .join(", ");
+
+      return {
+        "S.No": idx + 1,
+        "Admission / App No": enq.admissionNo || enq.applicationNo || enq.enquiryId || "",
+        "Enquiry ID": enq.enquiryId || "",
+        "Student Name": fullName,
+        Gender: enq.gender || "",
+        "Date of Birth": enq.dateOfBirth || "",
+        Programme: enq.programme || "",
+        Department: enq.department || dept,
+        Batch: enq.batch || "",
+        "Academic Year": selectedAcademicYear,
+        "Student Category": enq.studentCategory || "",
+        Quota: enq.quotaAskedFor || "",
+        Community: enq.community || "",
+        Caste: enq.caste || "",
+        Religion: enq.religion || "",
+        Scholarship: enq.scholarshipDetails || "",
+        "Student Mobile": enq.mobile || "",
+        "Parent Mobile": enq.parentMobile || "",
+        "Email ID": enq.emailId || enq.email || "",
+        "Father / Guardian": enq.fatherGuardianName || "",
+        "Mother Name": enq.motherName || "",
+        "School / College": enq.schoolCollege || "",
+        Maths: enq.mathsMark ?? "",
+        Physics: enq.physicsMark ?? "",
+        Chemistry: enq.chemistryMark ?? "",
+        "Total Marks": enq.totalMarks ?? "",
+        Cutoff: enq.cutoff ?? "",
+        "Hosteller / Day Scholar": enq.hostellerDayScholar || "",
+        "Transport Required": enq.transportRequired || "",
+        "Aadhaar No": enq.aadharNo || "",
+        "EMIS / UMIS No": enq.emsUmsNo || "",
+        Address: address || "",
+        District: enq.permanentDistrict || enq.presentDistrict || "",
+        Pincode: enq.permanentPincode || enq.presentPincode || "",
+        "Join Date": formatJoinDateDisplay(resolveJoinDate(enq)),
+      };
+    });
+
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const headers = Object.keys(rows[0]);
+    ws["!cols"] = headers.map((header) => {
+      const maxCellLen = rows.reduce((max, r) => {
+        const len = String(r[header] ?? "").length;
+        return len > max ? len : max;
+      }, header.length);
+      return { wch: Math.max(10, Math.min(45, maxCellLen + 3)) };
+    });
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Student Namelist");
+
+    const safeDept = String(dept)
+      .replace(/[^A-Za-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    XLSX.writeFile(wb, `${safeDept}_${selectedAcademicYear}_Students_${dateStamp}.xlsx`);
+  };
 
   const handleSaveJoinDate = async (enq) => {
     const newDate = String(editingJoinDateValue || "").trim();
@@ -827,7 +923,7 @@ export default function SeatManagement() {
                       }}
                       className="bg-white p-5 rounded-2xl border border-zinc-200/70 shadow-sm hover:shadow-md hover:border-[#120c7a]/30 transition-all space-y-4 relative overflow-hidden group cursor-pointer"
                     >
-                      <div className="flex justify-between items-start">
+                      <div className="flex justify-between items-start gap-2">
                         <div className="space-y-0.5">
                           <h5 className="font-bold text-zinc-800 text-[17px] leading-tight group-hover:text-[#120c7a] transition-colors flex items-center gap-1.5">
                             <span>{dept}</span>
@@ -837,7 +933,23 @@ export default function SeatManagement() {
                             Department · Click for Namelist
                           </p>
                         </div>
-                        {renderStatus(filledAmount, total)}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {filledAmount > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                exportDepartmentStudentsExcel(dept);
+                              }}
+                              title={`Export ${dept} student details to Excel`}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-semibold transition-colors"
+                            >
+                              <Download size={12} />
+                              <span>Excel</span>
+                            </button>
+                          )}
+                          {renderStatus(filledAmount, total)}
+                        </div>
                       </div>
 
                       <div className="bg-zinc-50/70 p-3 rounded-xl border border-zinc-100">
@@ -1832,6 +1944,17 @@ export default function SeatManagement() {
                       className="pl-8 pr-3 py-1.5 text-xs sm:text-sm bg-white border border-zinc-300 rounded-lg focus:ring-2 focus:ring-[#120c7a]/20 focus:border-[#120c7a] outline-none w-48 sm:w-56"
                     />
                   </div>
+                  {selectedDeptStudents.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => exportDepartmentStudentsExcel(selectedDeptModal, selectedDeptStudents)}
+                      title={`Export ${selectedDeptModal} student details to Excel`}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors whitespace-nowrap"
+                    >
+                      <Download size={14} />
+                      <span>Export Excel</span>
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       setSelectedDeptModal(null);

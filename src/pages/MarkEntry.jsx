@@ -1927,7 +1927,9 @@ export default function MarkEntry() {
           setQpMeta({
             qpaper_name: match.qpaper_name,
             semester: match.semester,
-            co_weightage: match.co_weightage || {}
+            co_weightage: match.co_weightage || {},
+            rubrics: Array.isArray(match.rubrics) ? match.rubrics : [],
+            practical_eval_mode: match.practical_eval_mode || 'common'
           });
 
           if (match.co_weightage && typeof match.co_weightage === 'object') {
@@ -2650,21 +2652,8 @@ export default function MarkEntry() {
             }
           }
 
-          // Fallback check on co_attainment
-          try {
-            const baseKeyParts = [batch, programme, department, targetSubCode, academicYear, semester].map(sanitizeKey);
-            const coAttainmentDocId = baseKeyParts.join('_') + (section ? `_${sanitizeKey(section)}` : '');
-            const examDocId = sanitizeKey(exam);
-            const subDocSnap = await getDoc(doc(db, 'co_attainment', coAttainmentDocId, 'exams', examDocId));
-            if (subDocSnap.exists() && subDocSnap.data()?.students && Object.keys(subDocSnap.data().students).length > 0) {
-              savedMarks = subDocSnap.data();
-              activeMarksId = `co_attainment_${subDocSnap.id}`;
-              marksDocumentCache.set(resolveSig, { id: activeMarksId, data: savedMarks });
-              return { savedMarks, activeMarksId };
-            }
-          } catch (e) { }
-
-          // Bounded timeout race for meta scan (never stalls > 1000ms)
+          // Search marks collection by metadata BEFORE falling back to co_attainment
+          // (co_attainment only stores CO totals and lacks per-question partA/partB/partC marks)
           const metaScanPromise = findMarksDocByMeta({
             batch, programme, department, subject, exam, academicYear, semester, markType: effectiveMarkType, section,
             qpName: qpMeta?.qpaper_name,
@@ -2676,7 +2665,21 @@ export default function MarkEntry() {
             savedMarks = found.data;
             activeMarksId = found.id;
             marksDocumentCache.set(resolveSig, { id: activeMarksId, data: savedMarks });
+            return { savedMarks, activeMarksId };
           }
+
+          // Last-resort fallback check on co_attainment (only when no doc exists in marks collection)
+          try {
+            const baseKeyParts = [batch, programme, department, targetSubCode, academicYear, semester].map(sanitizeKey);
+            const coAttainmentDocId = baseKeyParts.join('_') + (section ? `_${sanitizeKey(section)}` : '');
+            const examDocId = sanitizeKey(exam);
+            const subDocSnap = await getDoc(doc(db, 'co_attainment', coAttainmentDocId, 'exams', examDocId));
+            if (subDocSnap.exists() && subDocSnap.data()?.students && Object.keys(subDocSnap.data().students).length > 0) {
+              savedMarks = subDocSnap.data();
+              // Do not set activeMarksId to co_attainment_* so Save writes to a real marks doc
+              return { savedMarks, activeMarksId: null };
+            }
+          } catch (e) { }
 
           return { savedMarks, activeMarksId };
         };
@@ -2893,6 +2896,8 @@ export default function MarkEntry() {
             partB: saved.partB || {},
             partC: saved.partC || {},
             assignment: saved.assignment || {},
+            rubrics: saved.rubrics || {},
+            assignedQNo: saved.assignedQNo || 1,
             overall: saved.overall || "",
             grade: saved.grade || "",
             gradePoint: saved.gradePoint || "",
@@ -3015,6 +3020,7 @@ export default function MarkEntry() {
   };
 
   const isAssignmentLike = markType === 'Assignment' || markType === 'Project' || markType === 'Practical';
+  const hasPracticalRubrics = isAssignmentLike && Array.isArray(qpMeta?.rubrics) && qpMeta.rubrics.length > 0;
   const showAbsentColumn = markType !== 'Assignment';
 
   const calculateTotal = (regno, currentMarks) => {
@@ -3028,6 +3034,11 @@ export default function MarkEntry() {
     if (markType === 'CO Wise') {
       const coSum = activeCOs.reduce((a, co) => a + Number(s[co] || 0), 0);
       return coSum;
+    }
+
+    if (hasPracticalRubrics) {
+      const rubricTotal = Object.values(s.rubrics || {}).reduce((a, b) => a + Number(b || 0), 0);
+      return rubricTotal;
     }
 
     if (isAssignmentLike) {
@@ -3136,6 +3147,30 @@ export default function MarkEntry() {
       newData[regno].total = calculateTotal(regno, newData);
       return newData;
     });
+  };
+
+  const handleRubricMark = (regno, rubricKey, val) => {
+    setMarksData(prev => {
+      const newData = {
+        ...prev,
+        [regno]: {
+          ...prev[regno],
+          rubrics: { ...(prev[regno].rubrics || {}), [rubricKey]: val }
+        }
+      };
+      newData[regno].total = calculateTotal(regno, newData);
+      return newData;
+    });
+  };
+
+  const handleAssignedQNoChange = (regno, qNo) => {
+    setMarksData(prev => ({
+      ...prev,
+      [regno]: {
+        ...prev[regno],
+        assignedQNo: Number(qNo) || 1
+      }
+    }));
   };
 
   const handleGradeEntry = (regno, gradeVal) => {
@@ -3257,6 +3292,54 @@ export default function MarkEntry() {
           activeCOs.forEach(co => {
             coTotals[co] = Number(sData.overall || 0);
           });
+        } else if (hasPracticalRubrics) {
+          const rubricTotal = Object.values(sData.rubrics || {}).reduce((a, b) => a + Number(b || 0), 0);
+          if (rubricTotal > 0) {
+            const distributeByMappings = (mappings) => {
+              const valid = (mappings || []).filter(m => m?.co && /^CO\d+/i.test(String(m.co).trim()));
+              if (valid.length === 0) return;
+              const weights = valid.map(m => parseInt(m?.marks, 10) || 0);
+              const totalW = weights.reduce((a, b) => a + b, 0);
+              valid.forEach((m, idx) => {
+                const coKey = String(m.co).trim().toUpperCase();
+                const ratio = totalW > 0 ? (weights[idx] / totalW) : (1 / valid.length);
+                coTotals[coKey] = (coTotals[coKey] || 0) + (rubricTotal * ratio);
+              });
+            };
+
+            if (qpMeta?.practical_eval_mode === 'per_student_q' && assignmentConfig.length > 0) {
+              const qIdx = Math.max(0, Math.min(assignmentConfig.length - 1, (Number(sData.assignedQNo) || 1) - 1));
+              distributeByMappings(assignmentConfig[qIdx]?.mappings);
+            } else {
+              const allMappings = {};
+              (assignmentConfig || []).forEach(q => {
+                (q.mappings || []).forEach(m => {
+                  const coKey = String(m?.co || '').trim().toUpperCase();
+                  if (!coKey || !/^CO\d+/i.test(coKey)) return;
+                  allMappings[coKey] = (allMappings[coKey] || 0) + (parseInt(m?.marks, 10) || 1);
+                });
+              });
+              distributeByMappings(Object.entries(allMappings).map(([co, marks]) => ({ co, marks })));
+            }
+            Object.keys(coTotals).forEach(co => {
+              coTotals[co] = Math.round(coTotals[co]);
+            });
+          }
+          if (qpMeta?.practical_eval_mode === 'per_student_q' && assignmentConfig.length > 0) {
+            const rubricMaxSum = (qpMeta?.rubrics || []).reduce((s, r) => s + (Number(r.maxMarks) || 0), 0);
+            const qIdx = Math.max(0, Math.min(assignmentConfig.length - 1, (Number(sData.assignedQNo) || 1) - 1));
+            const valid = (assignmentConfig[qIdx]?.mappings || []).filter(m => m?.co && /^CO\d+/i.test(String(m.co).trim()));
+            const totalW = valid.reduce((s, m) => s + (parseInt(m?.marks, 10) || 0), 0);
+            const studentCoMax = {};
+            valid.forEach(m => {
+              const coKey = String(m.co).trim().toUpperCase();
+              const share = totalW > 0 ? Math.round(rubricMaxSum * ((parseInt(m?.marks, 10) || 0) / totalW)) : Math.round(rubricMaxSum / valid.length);
+              studentCoMax[coKey] = (studentCoMax[coKey] || 0) + share;
+            });
+            if (Object.keys(studentCoMax).length > 0) {
+              coTotals._coMax = studentCoMax;
+            }
+          }
         } else if (isAssignmentLike) {
           Object.entries(sData.assignment || {}).forEach(([qKey, mark]) => {
             const qIndex = parseInt(qKey.replace('Q', '')) - 1;
@@ -3361,7 +3444,8 @@ export default function MarkEntry() {
       (s.total > 0) ||
       (s.overall && s.overall !== "") ||
       Object.keys(s).some(k => /^CO\d+/i.test(k) && s[k] > 0) ||
-      (s.assignment && Object.values(s.assignment).some(m => m !== ""))
+      (s.assignment && Object.values(s.assignment).some(m => m !== "")) ||
+      (s.rubrics && Object.values(s.rubrics).some(m => m !== ""))
     );
 
     if (!hasValidEntries) {
@@ -3385,6 +3469,34 @@ export default function MarkEntry() {
       if (isUniversityExam || isIndirectAssessment) {
         const maxVal = isIndirectAssessment ? 3 : 100;
         activeCOs.forEach(co => { coMaxMarks[co] = maxVal; });
+      } else if (hasPracticalRubrics) {
+        const rubricMaxSum = (qpMeta?.rubrics || []).reduce((s, r) => s + (Number(r.maxMarks) || 0), 0);
+        const derived = {};
+        if (qpMeta?.practical_eval_mode === 'per_student_q' && assignmentConfig.length > 0) {
+          assignmentConfig.forEach(q => {
+            const valid = (q.mappings || []).filter(m => m?.co && /^CO\d+/i.test(String(m.co).trim()));
+            const totalW = valid.reduce((s, m) => s + (parseInt(m?.marks, 10) || 0), 0);
+            valid.forEach(m => {
+              const coKey = String(m.co).trim().toUpperCase();
+              const share = totalW > 0 ? Math.round(rubricMaxSum * ((parseInt(m?.marks, 10) || 0) / totalW)) : Math.round(rubricMaxSum / valid.length);
+              derived[coKey] = Math.max(derived[coKey] || 0, share);
+            });
+          });
+        } else {
+          const coWeights = {};
+          (assignmentConfig || []).forEach(q => {
+            (q.mappings || []).forEach(m => {
+              const coKey = String(m?.co || '').trim().toUpperCase();
+              if (!coKey || !/^CO\d+/i.test(coKey)) return;
+              coWeights[coKey] = (coWeights[coKey] || 0) + (parseInt(m?.marks, 10) || 1);
+            });
+          });
+          const totalW = Object.values(coWeights).reduce((a, b) => a + b, 0);
+          Object.entries(coWeights).forEach(([coKey, w]) => {
+            derived[coKey] = totalW > 0 ? Math.round(rubricMaxSum * (w / totalW)) : 0;
+          });
+        }
+        coMaxMarks = derived;
       } else if (isAssignmentLike) {
         // Assignment/Project/Practical: CO max marks = allocated marks per CO from mappings
         const derived = {};
@@ -3414,17 +3526,24 @@ export default function MarkEntry() {
             if (q.co) groups[base].add(String(q.co).trim().toUpperCase());
           });
           Object.values(groups).forEach(coSet => {
+            if (coSet.size === 0) return;
+            const share = marks / coSet.size;
             coSet.forEach(co => {
-              derived[co] = (derived[co] || 0) + marks;
+              derived[co] = (derived[co] || 0) + share;
             });
           });
+        });
+        Object.keys(derived).forEach(co => {
+          derived[co] = Math.round(derived[co]);
         });
 
         const weightage = qpMeta?.co_weightage || {};
         const weightageKeys = Object.keys(weightage).filter(k => Number(weightage[k]) > 0);
         const maxWeight = Math.max(0, ...weightageKeys.map(k => Number(weightage[k]) || 0));
+        const weightageSum = weightageKeys.reduce((s, k) => s + (Number(weightage[k]) || 0), 0);
+        const derivedSum = Object.values(derived).reduce((s, v) => s + (Number(v) || 0), 0);
 
-        if (maxWeight > 1) {
+        if (maxWeight > 1 && !(derivedSum > weightageSum && weightageSum > 0)) {
           weightageKeys.forEach(co => {
             coMaxMarks[String(co).trim().toUpperCase()] = Number(weightage[co]) || 0;
           });
@@ -3464,6 +3583,7 @@ export default function MarkEntry() {
         if (sData.overall !== undefined && sData.overall !== null && sData.overall !== '') entry.overall = sData.overall;
         if (sData.total !== undefined && sData.total !== null && sData.total !== '') entry.total = sData.total;
         if (sData.absent) entry.absent = true;
+        if (sData._coMax && typeof sData._coMax === 'object') entry._coMax = sData._coMax;
         Object.keys(sData).forEach(k => {
           if (/^CO\d+/i.test(k) && typeof sData[k] === 'number') {
             const cUpper = k.trim().toUpperCase();
@@ -3489,6 +3609,7 @@ export default function MarkEntry() {
           isIndirectAssessment: isIndirectAssessment,
           entry_mode: isUniversityExam ? markType : 'CO Wise',
           mark_type: markType,
+          practical_eval_mode: hasPracticalRubrics ? (qpMeta?.practical_eval_mode || 'common') : null,
           section: section || ""
         },
         co_max_marks: coMaxMarks,
@@ -3532,6 +3653,20 @@ export default function MarkEntry() {
         mainHeader.push("CO Marks");
         subHeader.push(co);
       });
+    } else if (hasPracticalRubrics) {
+      mainHeader = ["Register Number", "Student Name", "Absent"];
+      subHeader = ["", "", ""];
+      if (qpMeta?.practical_eval_mode === 'per_student_q' && assignmentConfig.length > 1) {
+        mainHeader.push("Allotted Q.No");
+        subHeader.push("Q.No");
+      }
+      (qpMeta?.rubrics || []).forEach((r, idx) => {
+        const rKey = r.id || `R${idx + 1}`;
+        mainHeader.push("Rubrics");
+        subHeader.push(`${r.criterion || rKey} (${r.maxMarks || 0})`);
+      });
+      mainHeader.push("Total");
+      subHeader.push("Total");
     } else if (isAssignment) {
       mainHeader = ["Register Number", "Student Name", "Absent"];
       subHeader = ["", "", ""];
@@ -3580,6 +3715,15 @@ export default function MarkEntry() {
         activeCOs.forEach(co => {
           row.push(isAbsent ? "AB" : (data[co] ?? ""));
         });
+      } else if (hasPracticalRubrics) {
+        if (qpMeta?.practical_eval_mode === 'per_student_q' && assignmentConfig.length > 1) {
+          row.push(isAbsent ? "AB" : `Q${data.assignedQNo || 1}`);
+        }
+        (qpMeta?.rubrics || []).forEach((r, idx) => {
+          const rKey = r.id || `R${idx + 1}`;
+          row.push(isAbsent ? "AB" : (data.rubrics?.[rKey] ?? ""));
+        });
+        row.push(isAbsent ? "AB" : (data.total || ""));
       } else if (isAssignment) {
         assignmentConfig.forEach((q, idx) => {
           row.push(isAbsent ? "AB" : (data.assignment?.[`Q${idx + 1}`] ?? ""));
@@ -4251,9 +4395,9 @@ export default function MarkEntry() {
               </button>
             </div>
           </div>
-          <div className="overflow-x-auto">
+          <div className="overflow-auto max-h-[72vh]">
             <table className="w-full border-collapse">
-              <thead>
+              <thead className="sticky top-0 z-20 bg-[#f8fafc] shadow-sm">
                 <tr className="bg-[#f8fafc]">
                   <th className="px-6 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 text-left w-48">Register Number</th>
                   <th className="px-6 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 text-left">Student Name</th>
@@ -4274,6 +4418,21 @@ export default function MarkEntry() {
                           <th key={co} className="px-6 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 text-center w-24">{co}</th>
                         ))
                       )}
+                      <th className="px-6 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 text-center w-24">Total</th>
+                    </>
+                  ) : hasPracticalRubrics ? (
+                    <>
+                      {qpMeta?.practical_eval_mode === 'per_student_q' && assignmentConfig.length > 1 && (
+                        <th className="px-4 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 text-center w-28">
+                          Allotted Q.No
+                        </th>
+                      )}
+                      {(qpMeta?.rubrics || []).map((r, rIdx) => (
+                        <th key={r.id || rIdx} className="px-4 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 text-center min-w-[120px]">
+                          <div>{r.criterion || `R${rIdx + 1}`}</div>
+                          <div className="text-[10px] font-semibold text-indigo-600">(Max: {r.maxMarks || 0})</div>
+                        </th>
+                      ))}
                       <th className="px-6 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 text-center w-24">Total</th>
                     </>
                   ) : isAssignmentLike ? (
@@ -4460,6 +4619,53 @@ export default function MarkEntry() {
                                 }, 0);
                                 return coSum;
                               })()}
+                            </td>
+                          </>
+                        ) : hasPracticalRubrics ? (
+                          <>
+                            {qpMeta?.practical_eval_mode === 'per_student_q' && assignmentConfig.length > 1 && (
+                              <td className={`px-4 py-3 border-r border-slate-50 text-center ${isAbsent ? 'opacity-40 grayscale' : ''}`}>
+                                <select
+                                  disabled={isAbsent}
+                                  value={data.assignedQNo || 1}
+                                  onChange={(e) => handleAssignedQNoChange(s.reg, e.target.value)}
+                                  className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500"
+                                >
+                                  {assignmentConfig.map((_, qIdx) => (
+                                    <option key={qIdx} value={qIdx + 1}>Q{qIdx + 1}</option>
+                                  ))}
+                                </select>
+                              </td>
+                            )}
+                            {(qpMeta?.rubrics || []).map((r, rIdx) => {
+                              const rKey = r.id || `R${rIdx + 1}`;
+                              const max = Number(r.maxMarks) || 100;
+                              return (
+                                <td key={rKey} className={`px-4 py-3 border-r border-slate-50 text-center ${isAbsent ? 'opacity-40 grayscale' : ''}`}>
+                                  <input
+                                    id={`input-Rubric-${rKey}-${s.reg}`}
+                                    type="text"
+                                    inputMode="decimal"
+                                    disabled={isAbsent}
+                                    value={data.rubrics?.[rKey] ?? ""}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      if (val !== '' && isNaN(val)) return;
+                                      let parsed = val === '' ? '' : Number(val);
+                                      if (parsed !== '' && parsed > max) {
+                                        showToastMsg(`Mark limit exceeded! Maximum for ${r.criterion || rKey} is ${max}.`, 'error');
+                                        parsed = '';
+                                      }
+                                      if (parsed !== '' && parsed < 0) parsed = 0;
+                                      handleRubricMark(s.reg, rKey, parsed);
+                                    }}
+                                    className="w-16 h-8 border border-slate-200 rounded-md text-center focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none disabled:bg-slate-50"
+                                  />
+                                </td>
+                              );
+                            })}
+                            <td className={`total-marks px-6 py-3 text-center font-black tabular-nums text-xl ${isAbsent ? 'text-red-600' : 'text-blue-600'}`}>
+                              {isAbsent ? 'AB' : data.total}
                             </td>
                           </>
                         ) : isAssignmentLike ? (

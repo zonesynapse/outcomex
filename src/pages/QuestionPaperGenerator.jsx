@@ -829,6 +829,9 @@ export default function QuestionPaperGenerator() {
   const [savedAssignmentConfig, setSavedAssignmentConfig] = useState([]);
   const [assignmentQuestionCount, setAssignmentQuestionCount] = useState(1);
   const [assignmentTotalMarks, setAssignmentTotalMarks] = useState(0);
+  const [practicalRubrics, setPracticalRubrics] = useState([]);
+  const [practicalEvalMode, setPracticalEvalMode] = useState('common'); // 'common' | 'per_student_q'
+  const [activeRubricPreset, setActiveRubricPreset] = useState(''); // 'none' | 'observation' | 'model_practical' | 'assignment_case' | 'seminar_project' | 'quiz' | 'custom'
 
   // Question Builder states
   const [qpQuestions, setQpQuestions] = useState([]);
@@ -1890,10 +1893,13 @@ export default function QuestionPaperGenerator() {
     });
 
     const isNonWrittenOrPractical =
+      assessmentType !== 'Exam' ||
       cleanExamName.includes('activity') ||
       cleanExamName.includes('assignment') ||
       cleanExamName.includes('survey') ||
       cleanExamName.includes('practical') ||
+      cleanExamName.includes('observation') ||
+      cleanExamName.includes('record') ||
       cleanExamName.includes('lab') ||
       cleanExamName.includes('viva') ||
       cleanExamName.includes('project') ||
@@ -1904,8 +1910,8 @@ export default function QuestionPaperGenerator() {
     const isWrittenTheoryExam = !isNonWrittenOrPractical;
     const assignSets = isWrittenTheoryExam ? subjectAssignmentSetCount : 0;
 
-    return Math.max(maxCfgSets, assignSets);
-  }, [exam, ciaConfigs, program, batch, getExamConfig, getEffectiveNumSets, subjectAssignmentSetCount, getRegulationForBatch]);
+    return isWrittenTheoryExam ? Math.max(maxCfgSets, assignSets) : 1;
+  }, [exam, ciaConfigs, program, batch, assessmentType, getExamConfig, getEffectiveNumSets, subjectAssignmentSetCount, getRegulationForBatch]);
 
   useEffect(() => {
     // In edit mode the loaded paper's own set (or URL param) is authoritative —
@@ -2365,6 +2371,9 @@ export default function QuestionPaperGenerator() {
     setCustomExam('');
     setShowParts(false);
     setQbAvailableQNos([]);
+    setPracticalRubrics([]);
+    setPracticalEvalMode('common');
+    setActiveRubricPreset('');
 
     const catClean = (catName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     if (catClean.includes('activity') || catClean.includes('assignment')) {
@@ -2909,7 +2918,9 @@ export default function QuestionPaperGenerator() {
 
     if (!qp) return { activeCOs, coWeightage };
 
-    // Assignment/Project/Practical: each mapping contributes marks directly to its CO
+    // Assignment/Project/Practical: each mapping contributes marks directly to its CO.
+    // For Practical papers with Overall Rubrics (e.g., 9 Qs x 100 = 900 raw, rubrics = 100),
+    // scale CO weightages proportionally to rubricsTotal so the summary table matches the 100-mark exam.
     if (qp.assessment_type === 'Assignment' || qp.assessment_type === 'Project' || qp.assessment_type === 'Practical') {
       (qp.assignment_config || []).forEach((q) => {
         const marks = parseInt(q?.marks, 10) || 0;
@@ -2923,6 +2934,24 @@ export default function QuestionPaperGenerator() {
           coWeightage[co] = (coWeightage[co] || 0) + mapMarks;
         });
       });
+
+      const rubricsArr = Array.isArray(qp.rubrics) ? qp.rubrics : [];
+      const rubricsTotal = (qp.assessment_type === 'Practical' || qp.assessment_type === 'Assignment' || qp.assessment_type === 'Project')
+        ? rubricsArr.reduce((s, r) => s + (Number(r?.maxMarks) || 0), 0)
+        : 0;
+      const rawSum = Object.values(coWeightage).reduce((s, v) => s + v, 0);
+      if (rubricsTotal > 0 && rawSum > rubricsTotal) {
+        const entries = Object.entries(coWeightage).map(([co, val]) => {
+          const exact = (val * rubricsTotal) / rawSum;
+          const floored = Math.floor(exact);
+          return { co, floored, rem: exact - floored };
+        });
+        let remaining = rubricsTotal - entries.reduce((s, e) => s + e.floored, 0);
+        entries.sort((a, b) => b.rem - a.rem);
+        entries.forEach((e, idx) => {
+          coWeightage[e.co] = e.floored + (idx < remaining ? 1 : 0);
+        });
+      }
       return { activeCOs, coWeightage };
     }
 
@@ -3060,6 +3089,16 @@ export default function QuestionPaperGenerator() {
           });
         });
       });
+      if ((assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') && Array.isArray(practicalRubrics) && practicalRubrics.length > 0) {
+        const rubricsTotal = practicalRubrics.reduce((s, r) => s + (Number(r?.maxMarks) || 0), 0);
+        const rawQuestionTotal = (questionsSource || []).reduce((s, q) => s + (parseInt(q?.marks, 10) || 0), 0);
+        if (rubricsTotal > 0 && rawQuestionTotal > rubricsTotal) {
+          const scale = rubricsTotal / rawQuestionTotal;
+          Object.keys(poMarks).forEach(k => {
+            poMarks[k] = Math.round(poMarks[k] * scale);
+          });
+        }
+      }
       return poMarks;
     }
 
@@ -3096,7 +3135,7 @@ export default function QuestionPaperGenerator() {
     });
 
     return poMarks;
-  }, [assessmentType, poSummaryMapping, getBaseQno]);
+  }, [assessmentType, poSummaryMapping, getBaseQno, practicalRubrics]);
 
   // Marks strictly from saved/loaded state
   const savedPoMarks = useMemo(() => {
@@ -3500,6 +3539,38 @@ export default function QuestionPaperGenerator() {
         });
       }
       html += `</tbody></table>`;
+      if ((qp.assessment_type === 'Practical' || qp.assessment_type === 'Assignment' || qp.assessment_type === 'Project') && Array.isArray(qp.rubrics) && qp.rubrics.length > 0) {
+        const rubricSum = qp.rubrics.reduce((s, r) => s + (Number(r.maxMarks) || 0), 0);
+        html += `
+          <div style="margin-top: 14px;">
+            <div style="font-weight: bold; font-size: 13px; margin-bottom: 6px; text-transform: uppercase;">
+              Evaluation Rubrics (${qp.practical_eval_mode === 'per_student_q' ? 'Allotted Question per Student' : 'Common Assessment'})
+            </div>
+            <table border="1" style="width: 100%; border-collapse: collapse; font-size: 12px;">
+              <thead>
+                <tr style="background: #f5f5f5;">
+                  <th style="width: 10%; text-align: center; padding: 5px;">S.No</th>
+                  <th style="width: 70%; text-align: left; padding: 5px;">Evaluation Parameter / Rubric Criterion</th>
+                  <th style="width: 20%; text-align: center; padding: 5px;">Max Marks</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${qp.rubrics.map((r, rIdx) => `
+                  <tr>
+                    <td style="text-align: center; padding: 5px;">${rIdx + 1}</td>
+                    <td style="padding: 5px;">${r.criterion || ''}</td>
+                    <td style="text-align: center; padding: 5px;">${r.maxMarks || 0}</td>
+                  </tr>
+                `).join('')}
+                <tr style="font-weight: bold; background: #fafafa;">
+                  <td colspan="2" style="text-align: right; padding: 5px;">Total Marks</td>
+                  <td style="text-align: center; padding: 5px;">${rubricSum}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
     } else {
       qp.parts.forEach((part, index) => {
         const partLetter = String.fromCharCode(64 + index + 1);
@@ -4150,6 +4221,8 @@ export default function QuestionPaperGenerator() {
             setNumParts(String(qp.assignment_config?.length || ''));
             setAssignmentConfig(resolveConfig(qp.assignment_config));
             setSavedAssignmentConfig(resolveConfig(qp.assignment_config));
+            setPracticalRubrics(Array.isArray(qp.rubrics) ? qp.rubrics : []);
+            setPracticalEvalMode(qp.practical_eval_mode || 'common');
             setSavedExamParts([]);
             setQpQuestions(qp.assignment_config || []);
           } else {
@@ -4266,6 +4339,8 @@ export default function QuestionPaperGenerator() {
             }));
             setAssignmentConfig(resolved);
             setSavedAssignmentConfig(resolved);
+            setPracticalRubrics(Array.isArray(qp.rubrics) ? qp.rubrics : []);
+            setPracticalEvalMode(qp.practical_eval_mode || 'common');
             setSavedExamParts([]);
             setQpQuestions(qp.assignment_config || []);
           } else {
@@ -5127,6 +5202,57 @@ export default function QuestionPaperGenerator() {
         const existing = assignmentConfig[i];
         return existing ? { ...existing } : { question: '', marks: '', mappings: [], kl: '', kldomain: '' };
       }));
+      if (assessmentType === 'Practical' && !editId && practicalRubrics.length === 0) {
+        const examCfg = ciaConfigs.find(c => c.id === exam);
+        const examLabel = String(exam === 'custom' ? customExam : (examCfg?.examName || exam || '')).toLowerCase();
+        const isModel = examLabel.includes('model');
+        setPracticalEvalMode(isModel ? 'per_student_q' : 'common');
+        setActiveRubricPreset(isModel ? 'model_practical' : 'observation');
+        setPracticalRubrics(
+          isModel
+            ? [
+                { id: 'R1', criterion: 'Aim / Algorithm / Circuit / Procedure', maxMarks: 20 },
+                { id: 'R2', criterion: 'Conduction / Execution / Debugging', maxMarks: 40 },
+                { id: 'R3', criterion: 'Output / Tabulation / Result', maxMarks: 20 },
+                { id: 'R4', criterion: 'Viva-Voce', maxMarks: 20 },
+              ]
+            : [
+                { id: 'R1', criterion: 'Preparation / Aim / Observation', maxMarks: 25 },
+                { id: 'R2', criterion: 'Conduction / Execution / Result', maxMarks: 35 },
+                { id: 'R3', criterion: 'Record & Timely Submission', maxMarks: 20 },
+                { id: 'R4', criterion: 'Viva-Voce', maxMarks: 20 },
+              ]
+        );
+      } else if (assessmentType === 'Project' && !editId && practicalRubrics.length === 0) {
+        const examCfg = ciaConfigs.find(c => c.id === exam);
+        const examLabel = String(exam === 'custom' ? customExam : (examCfg?.examName || exam || '')).toLowerCase();
+        setPracticalEvalMode('common');
+        if (examLabel.includes('2') || examLabel.includes('ii')) {
+          setActiveRubricPreset('review_2');
+          setPracticalRubrics([
+            { id: 'R1', criterion: 'System Architecture / Design & Modeling', maxMarks: 30 },
+            { id: 'R2', criterion: 'Implementation / Progress', maxMarks: 30 },
+            { id: 'R3', criterion: 'Results / Testing Plan', maxMarks: 20 },
+            { id: 'R4', criterion: 'Presentation & Viva-Voce', maxMarks: 20 },
+          ]);
+        } else if (examLabel.includes('3') || examLabel.includes('iii') || examLabel.includes('final')) {
+          setActiveRubricPreset('review_3');
+          setPracticalRubrics([
+            { id: 'R1', criterion: 'Complete Implementation & Working Demo', maxMarks: 30 },
+            { id: 'R2', criterion: 'Testing, Validation & Results Analysis', maxMarks: 25 },
+            { id: 'R3', criterion: 'Project Report & Documentation', maxMarks: 25 },
+            { id: 'R4', criterion: 'Presentation & Viva-Voce', maxMarks: 20 },
+          ]);
+        } else {
+          setActiveRubricPreset('review_1');
+          setPracticalRubrics([
+            { id: 'R1', criterion: 'Problem Identification & Objectives', maxMarks: 25 },
+            { id: 'R2', criterion: 'Literature Survey & Gap Analysis', maxMarks: 25 },
+            { id: 'R3', criterion: 'Proposed Methodology & Feasibility', maxMarks: 25 },
+            { id: 'R4', criterion: 'Presentation & Viva-Voce', maxMarks: 25 },
+          ]);
+        }
+      }
     } else if (assessmentType === 'Exam') {
       setPartsConfig(Array.from({ length: count }, (_, i) => {
         const existing = partsConfig[i];
@@ -5367,6 +5493,10 @@ export default function QuestionPaperGenerator() {
       assignmentConfig.forEach(q => {
         overallTotal += (parseInt(q.marks, 10) || 0);
       });
+      if ((assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') && Array.isArray(practicalRubrics) && practicalRubrics.length > 0) {
+        const rubricsTotal = practicalRubrics.reduce((s, r) => s + (Number(r?.maxMarks) || 0), 0);
+        if (rubricsTotal > 0) overallTotal = rubricsTotal;
+      }
     } else if (isAssignmentOrProject) {
       const hasMappings = assignmentConfig[0]?.mappings && assignmentConfig[0].mappings.length > 0;
       if (!hasMappings) {
@@ -5387,6 +5517,10 @@ export default function QuestionPaperGenerator() {
       assignmentConfig.forEach(q => {
         overallTotal += (parseInt(q.marks, 10) || 0);
       });
+      if ((assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') && Array.isArray(practicalRubrics) && practicalRubrics.length > 0) {
+        const rubricsTotal = practicalRubrics.reduce((s, r) => s + (Number(r?.maxMarks) || 0), 0);
+        if (rubricsTotal > 0) overallTotal = rubricsTotal;
+      }
     } else {
       if (!numParts) {
         showToast('Please select number of parts.', 'error');
@@ -5474,6 +5608,8 @@ export default function QuestionPaperGenerator() {
       assessment_type: assessmentType,
       parts: finalizedParts,
       assignment_config: assignmentConfig,
+      rubrics: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalRubrics.filter(r => r.criterion?.trim() && Number(r.maxMarks) > 0).map((r, i) => ({ id: r.id || `R${i + 1}`, criterion: r.criterion.trim(), maxMarks: Number(r.maxMarks) })) : [],
+      practical_eval_mode: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalEvalMode : null,
       assignment_kl: '',
       assignment_kl_domain: ''
     };
@@ -5720,6 +5856,8 @@ export default function QuestionPaperGenerator() {
       section: section || '',
       parts: [],
       assignment_config: assignmentConfig,
+      rubrics: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalRubrics.filter(r => r.criterion?.trim() && Number(r.maxMarks) > 0).map((r, i) => ({ id: r.id || `R${i + 1}`, criterion: r.criterion.trim(), maxMarks: Number(r.maxMarks) })) : [],
+      practical_eval_mode: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalEvalMode : null,
       assignment_kl: '',
       assignment_kl_domain: '',
       assessment_type: assessmentType,
@@ -6145,6 +6283,8 @@ export default function QuestionPaperGenerator() {
       qp_set: qpSet,
       parts: partsForPayload,
       assignment_config: (isAssignmentOrProject || assessmentType === 'Indirect') ? assignmentConfig : [],
+      rubrics: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalRubrics.filter(r => r.criterion?.trim() && Number(r.maxMarks) > 0).map((r, i) => ({ id: r.id || `R${i + 1}`, criterion: r.criterion.trim(), maxMarks: Number(r.maxMarks) })) : [],
+      practical_eval_mode: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalEvalMode : null,
       assessment_type: assessmentType,
       qpaper_name: exam === 'custom' ? examDisplay : exam,
       exam_name: examDisplay,
@@ -6520,6 +6660,8 @@ export default function QuestionPaperGenerator() {
         qp_set: qpSet,
         parts: partsForPayload,
         assignment_config: (isAssignmentOrProject || assessmentType === 'Indirect') ? assignmentConfig : [],
+        rubrics: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalRubrics.filter(r => r.criterion?.trim() && Number(r.maxMarks) > 0).map((r, i) => ({ id: r.id || `R${i + 1}`, criterion: r.criterion.trim(), maxMarks: Number(r.maxMarks) })) : [],
+        practical_eval_mode: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalEvalMode : null,
         assessment_type: assessmentType,
         qpaper_name: exam === 'custom' ? examDisplay : exam,
         exam_name: examDisplay,
@@ -6683,6 +6825,8 @@ export default function QuestionPaperGenerator() {
       assessment_type: assessmentType,
       parts: finalizedParts,
       assignment_config: (isAssignmentOrProject || assessmentType === 'Indirect') ? assignmentConfig : [],
+      rubrics: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalRubrics.filter(r => r.criterion?.trim() && Number(r.maxMarks) > 0).map((r, i) => ({ id: r.id || `R${i + 1}`, criterion: r.criterion.trim(), maxMarks: Number(r.maxMarks) })) : [],
+      practical_eval_mode: (assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') ? practicalEvalMode : null,
       assignment_kl: '',
       assignment_kl_domain: ''
     };
@@ -7229,7 +7373,7 @@ ${aiIncludeImages ? `6. VISUAL DIAGRAMS REQUIRED: The user has strictly requeste
         </div>
       )}
 
-      <div className="question-paper-page container mx-auto p-6 max-w-7xl">
+      <div className="question-paper-page w-full max-w-[1680px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {(hodComments || loadedPaperStatus === 'recorrected' || searchParams.get('status') === 'recorrected') && (
           <div className="mb-6 p-5 rounded-2xl border-2 border-amber-300 bg-gradient-to-r from-amber-50 via-orange-50/70 to-amber-50 shadow-sm animate-in fade-in slide-in-from-top-2 duration-300">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-amber-200/80">
@@ -7898,6 +8042,268 @@ ${aiIncludeImages ? `6. VISUAL DIAGRAMS REQUIRED: The user has strictly requeste
               })}
             </div>
 
+            {(assessmentType === 'Practical' || assessmentType === 'Assignment' || assessmentType === 'Project') && (
+              <div className="mt-8 p-6 rounded-2xl bg-indigo-50/40 border border-indigo-200/70 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-base font-bold text-[#120c7a] flex items-center gap-2">
+                      Overall Evaluation Rubrics {assessmentType !== 'Practical' ? '(Optional — NBA Standard)' : '(NBA Standard)'}
+                      <span className="px-2.5 py-0.5 bg-indigo-100 text-[#120c7a] text-[11px] font-bold rounded-full">
+                        {practicalRubrics.length > 0
+                          ? `Total: ${practicalRubrics.reduce((s, r) => s + (Number(r.maxMarks) || 0), 0)} Marks`
+                          : 'Direct Q.No Mode (No Rubrics)'}
+                      </span>
+                    </h4>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      COs remain mapped to the questions/tasks above. Leave empty for direct Q.No / Quiz mark entry, or add rubrics for criteria-based evaluation.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {assessmentType === 'Practical' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('common');
+                            setActiveRubricPreset('observation');
+                            setPracticalRubrics([
+                              { id: 'R1', criterion: 'Preparation / Aim / Observation', maxMarks: 25 },
+                              { id: 'R2', criterion: 'Conduction / Execution / Result', maxMarks: 35 },
+                              { id: 'R3', criterion: 'Record & Timely Submission', maxMarks: 20 },
+                              { id: 'R4', criterion: 'Viva-Voce', maxMarks: 20 },
+                            ]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${activeRubricPreset === 'observation' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                        >
+                          Observation &amp; Record Preset
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('per_student_q');
+                            setActiveRubricPreset('model_practical');
+                            setPracticalRubrics([
+                              { id: 'R1', criterion: 'Aim / Algorithm / Circuit / Procedure', maxMarks: 20 },
+                              { id: 'R2', criterion: 'Conduction / Execution / Debugging', maxMarks: 40 },
+                              { id: 'R3', criterion: 'Output / Tabulation / Result', maxMarks: 20 },
+                              { id: 'R4', criterion: 'Viva-Voce', maxMarks: 20 },
+                            ]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${activeRubricPreset === 'model_practical' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                        >
+                          Model Practical Preset
+                        </button>
+                      </>
+                    ) : assessmentType === 'Project' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('common');
+                            setActiveRubricPreset('review_1');
+                            setPracticalRubrics([
+                              { id: 'R1', criterion: 'Problem Identification & Objectives', maxMarks: 25 },
+                              { id: 'R2', criterion: 'Literature Survey & Gap Analysis', maxMarks: 25 },
+                              { id: 'R3', criterion: 'Proposed Methodology & Feasibility', maxMarks: 25 },
+                              { id: 'R4', criterion: 'Presentation & Viva-Voce', maxMarks: 25 },
+                            ]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${activeRubricPreset === 'review_1' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                        >
+                          Review 1 Preset (100m)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('common');
+                            setActiveRubricPreset('review_2');
+                            setPracticalRubrics([
+                              { id: 'R1', criterion: 'System Architecture / Design & Modeling', maxMarks: 30 },
+                              { id: 'R2', criterion: 'Implementation / Progress', maxMarks: 30 },
+                              { id: 'R3', criterion: 'Results / Testing Plan', maxMarks: 20 },
+                              { id: 'R4', criterion: 'Presentation & Viva-Voce', maxMarks: 20 },
+                            ]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${activeRubricPreset === 'review_2' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                        >
+                          Review 2 Preset (100m)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('common');
+                            setActiveRubricPreset('review_3');
+                            setPracticalRubrics([
+                              { id: 'R1', criterion: 'Complete Implementation & Working Demo', maxMarks: 30 },
+                              { id: 'R2', criterion: 'Testing, Validation & Results Analysis', maxMarks: 25 },
+                              { id: 'R3', criterion: 'Project Report & Documentation', maxMarks: 25 },
+                              { id: 'R4', criterion: 'Presentation & Viva-Voce', maxMarks: 20 },
+                            ]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${activeRubricPreset === 'review_3' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                        >
+                          Review 3 / Final Preset (100m)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('common');
+                            setActiveRubricPreset('none');
+                            setPracticalRubrics([]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${practicalRubrics.length === 0 ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}`}
+                        >
+                          No Rubrics (Direct Q.No)
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('common');
+                            setActiveRubricPreset('none');
+                            setPracticalRubrics([]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${practicalRubrics.length === 0 ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}`}
+                        >
+                          No Rubrics (Direct Q.No / Quiz)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('per_student_q');
+                            setActiveRubricPreset('assignment_case');
+                            setPracticalRubrics([
+                              { id: 'R1', criterion: 'Concept Clarity & Understanding', maxMarks: 15 },
+                              { id: 'R2', criterion: 'Analysis & Problem Solving', maxMarks: 15 },
+                              { id: 'R3', criterion: 'Presentation & Timely Submission', maxMarks: 10 },
+                            ]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${activeRubricPreset === 'assignment_case' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                        >
+                          Assignment / Case Study (40m)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('per_student_q');
+                            setActiveRubricPreset('seminar_project');
+                            setPracticalRubrics([
+                              { id: 'R1', criterion: 'Technical Content & Depth', maxMarks: 15 },
+                              { id: 'R2', criterion: 'Execution / Demonstration', maxMarks: 15 },
+                              { id: 'R3', criterion: 'Communication & Viva-Voce', maxMarks: 10 },
+                            ]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${activeRubricPreset === 'seminar_project' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                        >
+                          Seminar / Mini-Project (40m)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPracticalEvalMode('common');
+                            setActiveRubricPreset('quiz');
+                            setPracticalRubrics([
+                              { id: 'R1', criterion: 'Conceptual / Knowledge Accuracy', maxMarks: 8 },
+                              { id: 'R2', criterion: 'Analytical / Application Solving', maxMarks: 8 },
+                              { id: 'R3', criterion: 'Completion & Participation', maxMarks: 4 },
+                            ]);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-all ${activeRubricPreset === 'quiz' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                        >
+                          Quiz Rubrics (20m)
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextIdx = practicalRubrics.length + 1;
+                        setActiveRubricPreset('custom');
+                        setPracticalRubrics([...practicalRubrics, { id: `R${nextIdx}`, criterion: '', maxMarks: 10 }]);
+                      }}
+                      className="px-3 py-1.5 text-xs font-bold rounded-lg bg-[#120c7a] text-white hover:bg-indigo-900 transition-all"
+                    >
+                      + Add Criterion
+                    </button>
+                  </div>
+                </div>
+
+                {practicalRubrics.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-4 bg-white px-4 py-2.5 rounded-xl border border-slate-200 text-xs">
+                    <span className="font-bold text-slate-600">CO Distribution Mode:</span>
+                    <label className="flex items-center gap-1.5 cursor-pointer font-medium text-slate-700">
+                      <input
+                        type="radio"
+                        name="practicalEvalMode"
+                        checked={practicalEvalMode === 'common'}
+                        onChange={() => setPracticalEvalMode('common')}
+                        className="accent-[#120c7a]"
+                      />
+                      Common (split total across all questions&apos; CO weightage)
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer font-medium text-slate-700">
+                      <input
+                        type="radio"
+                        name="practicalEvalMode"
+                        checked={practicalEvalMode === 'per_student_q'}
+                        onChange={() => setPracticalEvalMode('per_student_q')}
+                        className="accent-[#120c7a]"
+                      />
+                      Allotted Q.No per Student (map total to student&apos;s allotted question CO)
+                    </label>
+                  </div>
+                )}
+
+                {practicalRubrics.length === 0 ? (
+                  <div className="text-xs text-slate-500 bg-white/80 rounded-xl p-4 border border-dashed border-slate-300 text-center">
+                    No rubrics configured (legacy direct experiment-wise mark entry mode). Click a preset above or <strong>+ Add Criterion</strong> to enable Overall Rubrics.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {practicalRubrics.map((r, rIdx) => (
+                      <div key={rIdx} className="flex items-center gap-3 bg-white p-2.5 rounded-xl border border-slate-200">
+                        <span className="w-8 text-center font-bold text-xs text-slate-400">R{rIdx + 1}</span>
+                        <input
+                          type="text"
+                          value={r.criterion}
+                          onChange={(e) => {
+                            const next = [...practicalRubrics];
+                            next[rIdx] = { ...next[rIdx], criterion: e.target.value };
+                            setPracticalRubrics(next);
+                          }}
+                          placeholder="Evaluation parameter name (e.g. Execution & Result)"
+                          className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-sm font-medium outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-slate-400">Max:</span>
+                          <input
+                            type="number"
+                            min="1"
+                            value={r.maxMarks}
+                            onChange={(e) => {
+                              const next = [...practicalRubrics];
+                              next[rIdx] = { ...next[rIdx], maxMarks: e.target.value === '' ? '' : Number(e.target.value) };
+                              setPracticalRubrics(next);
+                            }}
+                            className="w-20 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-sm font-bold text-center outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPracticalRubrics(practicalRubrics.filter((_, i) => i !== rIdx))}
+                          className="px-2.5 py-1.5 text-xs font-bold text-red-600 hover:bg-red-50 rounded-lg transition-all"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap justify-center items-center gap-4 mt-8">
               <button
                 type="button"
@@ -8306,19 +8712,21 @@ ${aiIncludeImages ? `6. VISUAL DIAGRAMS REQUIRED: The user has strictly requeste
               <Bookmark size={18} />
               {isSavingDraft ? "Saving Draft..." : "Save Draft"}
             </button>
-            <button
-              onClick={() => {
-                if (!currentUserSignatureUrl) {
-                  showToast("Please upload your digital signature in your profile before forwarding.", "error");
-                  return;
-                }
-                handleForwardPaper();
-              }}
-              className={`px-8 py-3 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all shadow-lg shadow-blue-900/20 flex items-center gap-2 ${!currentUserSignatureUrl ? 'opacity-60' : ''}`}
-            >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
-              Forward to Academic Coordinator
-            </button>
+            {assessmentType === 'Exam' && (
+              <button
+                onClick={() => {
+                  if (!currentUserSignatureUrl) {
+                    showToast("Please upload your digital signature in your profile before forwarding.", "error");
+                    return;
+                  }
+                  handleForwardPaper();
+                }}
+                className={`px-8 py-3 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all shadow-lg shadow-blue-900/20 flex items-center gap-2 ${!currentUserSignatureUrl ? 'opacity-60' : ''}`}
+              >
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+                Forward to Academic Coordinator
+              </button>
+            )}
             <button
               onClick={() => isAssignmentOrProject ? handleSaveAssignment() : handleSaveQuestionPaper()}
               className="px-8 py-3 bg-emerald-600 text-white font-bold rounded-xl hover:bg-emerald-700 transition-all shadow-lg shadow-emerald-900/20 flex items-center gap-2"

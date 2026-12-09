@@ -958,36 +958,43 @@ export default function StudentSurveys() {
                 )}
 
                 {q.type === "rating" && (
-                  <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 pt-1">
-                    {[1, 2, 3, 4, 5].map((star) => {
-                      const active = Number(val) >= star;
-                      return (
-                        <button
-                          key={star}
-                          type="button"
-                          onClick={() => setAnswerValue(q.id, Number(val) === star ? "" : star)}
-                          className={`flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-2xl border transition-all ${
-                            active
-                              ? "border-amber-400 bg-amber-50 text-amber-500 scale-105 shadow-sm"
-                              : "border-slate-200 bg-white text-slate-300 hover:border-amber-300 hover:text-amber-400"
-                          }`}
-                        >
-                          <Star className={`h-5 w-5 ${active ? "fill-amber-400" : ""}`} />
-                        </button>
-                      );
-                    })}
-                    {val ? (
-                      <div className="flex items-center gap-2 ml-1">
-                        <span className="text-xs font-bold text-amber-600">{val} / 5 Stars</span>
-                        <button
-                          type="button"
-                          onClick={() => setAnswerValue(q.id, "")}
-                          className="rounded-lg bg-slate-100 hover:bg-rose-50 px-2 py-1 text-[11px] font-semibold text-slate-500 hover:text-rose-600 transition-colors"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    ) : null}
+                  <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+                      {[1, 2, 3, 4, 5].map((star) => {
+                        const active = Number(val) >= star;
+                        return (
+                          <button
+                            key={star}
+                            type="button"
+                            onClick={() => setAnswerValue(q.id, Number(val) === star ? "" : star)}
+                            className={`flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-2xl border transition-all ${
+                              active
+                                ? "border-amber-400 bg-amber-50 text-amber-500 scale-105 shadow-sm"
+                                : "border-slate-200 bg-white text-slate-300 hover:border-amber-300 hover:text-amber-400"
+                            }`}
+                          >
+                            <Star className={`h-5 w-5 ${active ? "fill-amber-400" : ""}`} />
+                          </button>
+                        );
+                      })}
+                      {val ? (
+                        <div className="flex items-center gap-2 ml-1">
+                          <span className="text-xs font-bold text-amber-600">
+                            {val} / 5 ({["", "Poor", "Fair", "Good", "Very Good", "Excellent"][Number(val)]})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setAnswerValue(q.id, "")}
+                            className="rounded-lg bg-slate-100 hover:bg-rose-50 px-2 py-1 text-[11px] font-semibold text-slate-500 hover:text-rose-600 transition-colors"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                    <p className="text-[11px] font-medium text-slate-500 bg-slate-50 border border-slate-200/70 rounded-xl px-3 py-1.5 inline-block">
+                      5 = Excellent, 4 = Very Good, 3 = Good, 2 = Fair, 1 = Poor.
+                    </p>
                   </div>
                 )}
 

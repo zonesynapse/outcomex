@@ -889,23 +889,46 @@ export default function CoPoMapping() {
       // 1. Direct cumulative internal marks & cumulative max marks per student
       const totalInternal = {};
       const totalIMax = {};
+      const perStudentIMax = {};
+      const assessedPerCo = {};
+      const nonPerStudentQCos = new Set();
 
       if (internalChildren.length > 0) {
         internalChildren.forEach(child => {
           const childCoMax = child.data.co_max_marks || {};
+          const isPerStudentQ = child.data?._meta?.practical_eval_mode === 'per_student_q';
+          if (!isPerStudentQ) {
+            Object.entries(childCoMax).forEach(([k, v]) => {
+              const cKey = k.toUpperCase();
+              if (Number(v || 0) > 0) nonPerStudentQCos.add(cKey);
+              totalIMax[cKey] = (totalIMax[cKey] || 0) + Number(v || 0);
+            });
+          }
           Object.entries(child.data.students || {}).forEach(([reg, sdata]) => {
             if (!totalInternal[reg]) totalInternal[reg] = { name: sdata.name || '' };
+            if (!perStudentIMax[reg]) perStudentIMax[reg] = {};
+            if (!assessedPerCo[reg]) assessedPerCo[reg] = {};
             Object.entries(sdata).forEach(([k, v]) => {
               if (/^CO\d+/i.test(k) && typeof v === 'number') {
                 const cKey = k.toUpperCase();
-                const cMax = Number(childCoMax[k] || childCoMax[cKey] || 0);
+                const cMax = Number(sdata._coMax?.[k] || sdata._coMax?.[cKey] || childCoMax[k] || childCoMax[cKey] || 0);
                 const clampedV = (cMax > 0 && v > cMax) ? cMax : v;
                 totalInternal[reg][cKey] = (totalInternal[reg][cKey] || 0) + clampedV;
+                assessedPerCo[reg][cKey] = true;
+                if (isPerStudentQ) {
+                  perStudentIMax[reg][cKey] = (perStudentIMax[reg][cKey] || 0) + cMax;
+                }
               }
             });
-          });
-          Object.entries(child.data.co_max_marks || {}).forEach(([k, v]) => {
-            totalIMax[k.toUpperCase()] = (totalIMax[k.toUpperCase()] || 0) + Number(v || 0);
+            if (isPerStudentQ && sdata?.absent) {
+              Object.entries(childCoMax).forEach(([k, v]) => {
+                if (/^CO\d+/i.test(k)) {
+                  const cKey = k.toUpperCase();
+                  assessedPerCo[reg][cKey] = true;
+                  perStudentIMax[reg][cKey] = (perStudentIMax[reg][cKey] || 0) + Number(v || 0);
+                }
+              });
+            }
           });
         });
       }
@@ -934,11 +957,11 @@ export default function CoPoMapping() {
           const iv = Number(iData[k] || 0);
           const uv = Number(uData[k] || uData[k.toLowerCase()] || 0);
 
-          let im = Number(totalIMax[k] || 0);
+          let im = Number(totalIMax[k] || 0) + Number(perStudentIMax[reg]?.[k] || 0);
           let um = Number(uMax[k] || 0);
 
           const observedIMax = Math.max(0, ...Object.values(totalInternal).map(s => Number(s[k] || 0)));
-          if (im <= 1 || (observedIMax > 0 && im < observedIMax)) {
+          if (im <= 1 || (observedIMax > 0 && im < observedIMax && !perStudentIMax[reg]?.[k])) {
             if (observedIMax <= 20.5) im = 20;
             else if (observedIMax <= 25) im = 25;
             else if (observedIMax <= 50) im = 50;
@@ -967,6 +990,7 @@ export default function CoPoMapping() {
       // 2. Direct Attainment per CO
       const allCoKeys = Array.from(new Set([
         ...Object.keys(totalIMax),
+        ...internalChildren.flatMap(c => Object.keys(c.data?.co_max_marks || {}).map(k => k.toUpperCase())),
         ...Object.keys(uMax)
       ])).sort((a, b) => {
         const na = Number(a.replace(/[^0-9]/g, '')) || 0;
@@ -983,14 +1007,18 @@ export default function CoPoMapping() {
       ];
 
       const directAttainmentStats = {};
-      const studentTotalValues = Object.values(consolidationStudentTotals);
-      const totalStudents = studentTotalValues.length;
+      const allRegEntries = Object.entries(consolidationStudentTotals);
 
       allCoKeys.forEach(co => {
         let countGreaterEqual = 0;
         let countLess = 0;
+        const hasGeneralExamForCo = nonPerStudentQCos.has(co) || !!uniChild;
+        const eligibleEntries = hasGeneralExamForCo
+          ? allRegEntries
+          : allRegEntries.filter(([reg]) => assessedPerCo[reg]?.[co]);
+        const totalStudents = eligibleEntries.length;
 
-        studentTotalValues.forEach(s => {
+        eligibleEntries.forEach(([, s]) => {
           const markPct = s[co] || 0;
           if (markPct >= effectiveCutoff) {
             countGreaterEqual++;

@@ -44,9 +44,7 @@ export default function OfficialFeeReceiptModal({
   payment,
   studentData,
 }) {
-  if (!open || !payment) return null;
-
-  const p = payment;
+  const p = payment || {};
   const isDueDemand = Boolean(p.isDueDemand);
   const isConsolidated = Boolean(p.isConsolidated);
   const isExamFee = Boolean(
@@ -198,7 +196,9 @@ export default function OfficialFeeReceiptModal({
     };
     fetchOriginal();
     return () => { isMounted = false; };
-  }, [open, p, cleanOrderId]);
+  }, [open, payment, cleanOrderId]);
+
+  if (!open || !payment) return null;
 
   let txId = "—";
   if (isDueDemand) {

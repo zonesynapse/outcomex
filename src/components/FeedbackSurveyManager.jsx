@@ -79,6 +79,7 @@ export default function FeedbackSurveyManager({
   defaultProgramme = "",
   defaultDepartment = "",
   roleLabel = "HOD",
+  onClose = null,
 }) {
   const [isExpanded, setIsExpanded] = useState(true);
   const [surveys, setSurveys] = useState([]);
@@ -791,14 +792,25 @@ export default function FeedbackSurveyManager({
               Create Feedback Survey
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setIsExpanded((v) => !v)}
-            className="rounded-xl bg-white/10 hover:bg-white/20 p-2 text-white transition-colors"
-            title={isExpanded ? "Collapse" : "Expand"}
-          >
-            {isExpanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-          </button>
+          {onClose ? (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl bg-white/10 hover:bg-white/20 p-2 text-white transition-colors"
+              title="Close"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setIsExpanded((v) => !v)}
+              className="rounded-xl bg-white/10 hover:bg-white/20 p-2 text-white transition-colors"
+              title={isExpanded ? "Collapse" : "Expand"}
+            >
+              {isExpanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+            </button>
+          )}
         </div>
       </div>
 

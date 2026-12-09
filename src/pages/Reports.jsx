@@ -469,10 +469,16 @@ export default function Reports() {
             if (qpCodeOf(qp) !== targetCode) return;
             if (qp.batch && byear && yearStartOf(qp.batch) && yearStartOf(qp.batch) !== byear) return;
             let total = 0;
-            (Array.isArray(qp.parts) ? qp.parts : []).forEach(p => {
-              const n = Number(p.num_questions || 0), m = Number(p.marks_per_question || 0);
-              if (n > 0 && m > 0) total += n * m;
-            });
+            if (Array.isArray(qp.rubrics) && qp.rubrics.length > 0) {
+              const rSum = qp.rubrics.reduce((a, r) => a + (Number(r?.maxMarks) || 0), 0);
+              if (rSum > 0) total = rSum;
+            }
+            if (!(total > 0)) {
+              (Array.isArray(qp.parts) ? qp.parts : []).forEach(p => {
+                const n = Number(p.num_questions || 0), m = Number(p.marks_per_question || 0);
+                if (n > 0 && m > 0) total += n * m;
+              });
+            }
             if (!(total > 0) && Array.isArray(qp.assignment_config)) {
               total = qp.assignment_config.reduce((a, q) => a + (Number(q.marks) || 0), 0);
             }
@@ -742,12 +748,47 @@ export default function Reports() {
         const regAyKeyStrict = `${regKeyStrict}_${ayKeyStrict}`;
         const regAyKey = `${regKey}_${ayKey}`;
 
-        const weightageDoc = courseWeightageData[regAyKeyStrict] || courseWeightageData[regAyKey] || courseWeightageData[regKeyStrict] || courseWeightageData[regKey] || {};
-        const ctWeightage = weightageDoc[courseType] || weightageDoc[Object.keys(weightageDoc).find(k => !k.startsWith('_'))] || {};
-        const catConfigMap = ctWeightage._category_config || {};
+        let weightageDoc = courseWeightageData[regAyKeyStrict] || courseWeightageData[regAyKey] || courseWeightageData[regKeyStrict] || courseWeightageData[regKey];
+        if (!weightageDoc && courseWeightageData) {
+          for (const [docId, val] of Object.entries(courseWeightageData)) {
+            if (!val || typeof val !== 'object') continue;
+            if (isRegMatch(docId, regulation)) {
+              if (academicYear && isAyMatch(docId, academicYear)) {
+                weightageDoc = val;
+                break;
+              }
+              if (!weightageDoc) weightageDoc = val;
+            }
+          }
+        }
+        weightageDoc = weightageDoc || {};
+
+        const ctAliases = (() => {
+          const base = String(courseType || '').trim();
+          const low = base.toLowerCase();
+          if (low.includes('lab') || low.includes('practical')) return [base, 'Practical', 'Laboratory', 'Lab', 'Practical Courses', 'Laboratory Courses'];
+          if (low.includes('integrated') || low.includes('theory cum practical')) return [base, 'Theory cum Practical', 'Integrated', 'Theory'];
+          return [base];
+        })();
+        const isLabOrPracticalSubject = /lab|practical/i.test(String(courseType || ''));
+        const findCtKey = (docObj) => Object.keys(docObj || {}).find(
+          k => !k.startsWith('_') && ctAliases.some(a => a && (k.toLowerCase() === a.toLowerCase() || (isLabOrPracticalSubject && /practical|lab/i.test(k))))
+        );
+        let matchedCtKey = findCtKey(weightageDoc);
+        if (!matchedCtKey && courseWeightageData) {
+          for (const [docId, val] of Object.entries(courseWeightageData)) {
+            if (!val || typeof val !== 'object' || !isRegMatch(docId, regulation)) continue;
+            const k = findCtKey(val);
+            if (k) { weightageDoc = val; matchedCtKey = k; break; }
+          }
+        }
+        const ctWeightage = weightageDoc[courseType] || (matchedCtKey ? weightageDoc[matchedCtKey] : null) || (!isLabOrPracticalSubject ? weightageDoc[Object.keys(weightageDoc).find(k => !k.startsWith('_'))] : null) || {};
+        const catConfigMap = ctWeightage._category_config || (isLabOrPracticalSubject ? { Practical: { consider_for_internal: true, weightage: 100 } } : {});
         const normalizedCatConfigMap = {};
         Object.entries(catConfigMap).forEach(([k, v]) => { normalizedCatConfigMap[k.toUpperCase()] = v; });
-        const internalPct = Number(weightageDoc._percentages?.[courseType]) || 0;
+        const pctMap = weightageDoc._percentages || {};
+        const matchedPctKey = Object.keys(pctMap).find(k => ctAliases.some(a => a && (k.toLowerCase() === a.toLowerCase() || (isLabOrPracticalSubject && /practical|lab/i.test(k)))));
+        const internalPct = Number(pctMap[courseType] ?? (matchedPctKey ? pctMap[matchedPctKey] : 0)) || 0;
 
         const columns = [];
         let allExamIds = [];
@@ -773,13 +814,20 @@ export default function Reports() {
           const dynamicExams = primaryConfigs.filter(c => {
             if (regulation && c.regulation && sanitizeKey(c.regulation) !== regKey && sanitizeKeyStrict(c.regulation) !== regKeyStrict) return false;
             if (courseType && Array.isArray(c.courseTypes) && c.courseTypes.length > 0) {
-              const ctMatch = c.courseTypes.some(t => String(t).trim().toLowerCase() === String(courseType).trim().toLowerCase());
+              const ctMatch = c.courseTypes.some(t => {
+                const tl = String(t).trim().toLowerCase();
+                return ctAliases.some(a => a && tl === a.toLowerCase());
+              });
               if (!ctMatch) return false;
             }
             const cAY = String(c.academicYear || '').trim();
             const selAY = String(academicYear || '').trim();
             if (cAY && selAY && sanitizeKey(cAY) !== sanitizeKey(selAY)) return false;
-            return getExamCategory(c).toLowerCase() === catName.toLowerCase();
+            const cat = getExamCategory(c);
+            const isExamPractical = c.isPractical || /practical|lab|observation|record/i.test(c.examName || c.id || '');
+            if (isLabOrPracticalSubject && !isExamPractical && !c.isUniversity && !c.isIndirectAssessment) return false;
+            if (!isLabOrPracticalSubject && normCourseType === 'theory' && isExamPractical) return false;
+            return cat.toLowerCase() === catName.toLowerCase();
           });
 
           const candidates = [];
@@ -1140,7 +1188,12 @@ export default function Reports() {
     }
     weightageDoc = weightageDoc || {};
 
-    const ctKey = Object.keys(weightageDoc).find(k => k.trim().toLowerCase() === normCourseType);
+    const ctKey = Object.keys(weightageDoc).find(k => {
+      const kl = k.trim().toLowerCase();
+      if (kl === normCourseType) return true;
+      if (/lab|practical/i.test(normCourseType) && /lab|practical/i.test(kl)) return true;
+      return false;
+    });
     const ctWeightage = ctKey ? weightageDoc[ctKey] : {};
     const catConfig = ctWeightage?._category_config || {};
 
@@ -1933,16 +1986,22 @@ export default function Reports() {
       return;
     }
 
-    const subjectKeyParts = [batch, programme, department, extraSubject, academicYear, semester].map(sanitizeKey);
-    const coAttainmentDocId = subjectKeyParts.join('_') + (section ? `_${sanitizeKey(section)}` : '');
-    let rootData = null;
-    let examDocs = [];
+    const batchDisplay = batch ? formatBatchDisplay(batch) : '';
+    const batchVariants = Array.from(new Set([batch, batchDisplay].filter(Boolean)));
+    const candidateCoIds = batchVariants.map(bVal => {
+      const parts = [bVal, programme, department, extraSubject, academicYear, semester].map(sanitizeKey);
+      return parts.join('_') + (section ? `_${sanitizeKey(section)}` : '');
+    });
+    const coAttainmentDocId = candidateCoIds[0];
+    const rootDataById = {};
+    const examDocsById = {};
 
     // Fallback children built straight from `marks` docs (for mark entries saved
     // before the co_attainment write existed, or under legacy QP-ID exam slots).
     // Keyed by coAttainmentDocId so later listener re-fires keep including them.
     const buildChildren = () => {
       let children = [];
+      const examDocs = Object.values(examDocsById).flat();
 
       // Add subcollection exam docs (primary format from MarkEntry)
       examDocs.forEach(eDoc => {
@@ -1980,61 +2039,75 @@ export default function Reports() {
       });
 
       // Add legacy root doc data if exists
-      if (rootData?.co_max_marks || rootData?.students) {
-        const m = rootData._meta || {};
-        let label = m.exam || m.exam_name || 'Legacy';
-        const isUniversity = !!(
-          m.is_university ||
-          (m.qpaper_name && ciaConfigs[m.qpaper_name] && (ciaConfigs[m.qpaper_name].is_university || ciaConfigs[m.qpaper_name].isUniversity)) ||
-          (m.exam && ciaConfigs[m.exam] && (ciaConfigs[m.exam].is_university || ciaConfigs[m.exam].isUniversity)) ||
-          String(m.exam || '').toLowerCase().includes('uni') ||
-          String(m.qpaper_name || '').toLowerCase().includes('uni')
-        );
-        const isIndirect = !!(
-          m.isIndirectAssessment ||
-          m.is_indirect ||
-          m.isIndirect ||
-          (m.qpaper_name && (ciaConfigs[m.qpaper_name]?.isIndirectAssessment || ciaConfigs[m.qpaper_name]?.isIndirect)) ||
-          (m.exam && (ciaConfigs[m.exam]?.isIndirectAssessment || ciaConfigs[m.exam]?.isIndirect)) ||
-          (m.exam_name && (ciaConfigs[m.exam_name]?.isIndirectAssessment || ciaConfigs[m.exam_name]?.isIndirect)) ||
-          /indirect|survey|exit|ces/i.test(String(label || m.exam || m.exam_name || '')) ||
-          Object.values(ciaConfigs || {}).some(cfg => 
-            (cfg?.isIndirectAssessment || cfg?.isIndirect) && (
-              cfg?.examName === m.exam ||
-              cfg?.examName === m.exam_name ||
-              cfg?.examName === label ||
-              (cfg?.examName && String(label || m.exam || '').toLowerCase().includes(String(cfg.examName).toLowerCase()))
+      Object.values(rootDataById).forEach(rootData => {
+        if (rootData?.co_max_marks || rootData?.students) {
+          const m = rootData._meta || {};
+          let label = m.exam || m.exam_name || 'Legacy';
+          const isUniversity = !!(
+            m.is_university ||
+            (m.qpaper_name && ciaConfigs[m.qpaper_name] && (ciaConfigs[m.qpaper_name].is_university || ciaConfigs[m.qpaper_name].isUniversity)) ||
+            (m.exam && ciaConfigs[m.exam] && (ciaConfigs[m.exam].is_university || ciaConfigs[m.exam].isUniversity)) ||
+            String(m.exam || '').toLowerCase().includes('uni') ||
+            String(m.qpaper_name || '').toLowerCase().includes('uni')
+          );
+          const isIndirect = !!(
+            m.isIndirectAssessment ||
+            m.is_indirect ||
+            m.isIndirect ||
+            (m.qpaper_name && (ciaConfigs[m.qpaper_name]?.isIndirectAssessment || ciaConfigs[m.qpaper_name]?.isIndirect)) ||
+            (m.exam && (ciaConfigs[m.exam]?.isIndirectAssessment || ciaConfigs[m.exam]?.isIndirect)) ||
+            (m.exam_name && (ciaConfigs[m.exam_name]?.isIndirectAssessment || ciaConfigs[m.exam_name]?.isIndirect)) ||
+            /indirect|survey|exit|ces/i.test(String(label || m.exam || m.exam_name || '')) ||
+            Object.values(ciaConfigs || {}).some(cfg => 
+              (cfg?.isIndirectAssessment || cfg?.isIndirect) && (
+                cfg?.examName === m.exam ||
+                cfg?.examName === m.exam_name ||
+                cfg?.examName === label ||
+                (cfg?.examName && String(label || m.exam || '').toLowerCase().includes(String(cfg.examName).toLowerCase()))
+              )
             )
-          )
-        );
-        children.push({ key: '_legacy', data: rootData, isUniversity, isIndirect, label });
-      }
+          );
+          children.push({ key: '_legacy', data: rootData, isUniversity, isIndirect, label });
+        }
+      });
 
-      // Add fallback children from marks collection ONLY for exams not already present
+      // Add all fallback children from marks collection so childQualityScore deduplication
+      // can pick the valid marks doc over stale/inconsistent legacy push-ID co_attainment docs.
       const fbCached = marksFallbackRef.current[coAttainmentDocId];
+      const fbByNormRef = {};
       if (Array.isArray(fbCached)) {
-        const existingNormLabels = new Set(
-          children.map(c => String(c.label || '').toLowerCase().replace(/[^a-z0-9]/g, ''))
-        );
+        // If a co_attainment doc has inflated co_max_marks (e.g. 180 from legacy Either/Or
+        // double-counting) while marksFallback derived a valid smaller total (e.g. 100),
+        // heal the co_max_marks in-memory so Consolidation displays the true paper max.
         fbCached.forEach(fbChild => {
-          const norm = String(fbChild.label || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (!existingNormLabels.has(norm)) {
-            existingNormLabels.add(norm);
-            children.push(fbChild);
+          const n = String(fbChild.label || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (n) fbByNormRef[n] = fbChild;
+          children.push(fbChild);
+        });
+        children.forEach(c => {
+          if (String(c.key || '').startsWith('marks_')) return;
+          if (c.data?._meta?.practical_eval_mode === 'per_student_q') return;
+          const n = String(c.label || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const fbMatch = fbByNormRef[n];
+          if (!fbMatch) return;
+          const cSum = Object.values(c.data?.co_max_marks || {}).reduce((s, v) => s + (Number(v) || 0), 0);
+          const fbSum = Object.values(fbMatch.data?.co_max_marks || {}).reduce((s, v) => s + (Number(v) || 0), 0);
+          const maxStTotal = Math.max(0, ...Object.values(c.data?.students || {}).map(st => Number(st?.total || 0) || 0));
+          if (fbSum > 0 && cSum > fbSum && (maxStTotal <= 0 || fbSum >= maxStTotal)) {
+            c.data = { ...c.data, co_max_marks: { ...fbMatch.data.co_max_marks } };
           }
+        });
+      } else if (marksFallbackRef.current[coAttainmentDocId] === undefined) {
+        marksFallbackRef.current[coAttainmentDocId] = 'loading';
+        scanMarksForConsolidation().then(fb => {
+          marksFallbackRef.current[coAttainmentDocId] = fb;
+          if (fb && fb.length > 0) buildChildren();
+          else setLoadingConsolidation(false);
         });
       }
 
       if (children.length === 0) {
-        // No co_attainment data — fall back to `marks` so entered marks stay visible.
-        if (marksFallbackRef.current[coAttainmentDocId] === undefined) {
-          marksFallbackRef.current[coAttainmentDocId] = 'loading';
-          scanMarksForConsolidation().then(fb => {
-            marksFallbackRef.current[coAttainmentDocId] = fb;
-            if (fb && fb.length > 0) buildChildren();
-            else setLoadingConsolidation(false);
-          });
-        } else if (marksFallbackRef.current[coAttainmentDocId] !== 'loading') {
+        if (marksFallbackRef.current[coAttainmentDocId] !== 'loading') {
           setLoadingConsolidation(false);
         }
         setConsolidationChildren([]);
@@ -2042,10 +2115,22 @@ export default function Reports() {
         return;
       }
 
-      // Deduplicate children strictly by normalized label so no duplicate exam ever appears
+      // Deduplicate children strictly by normalized label so no duplicate exam ever appears.
+      // Prefer valid non-push-ID / consistent co_max_marks docs over stale legacy push-ID docs.
       const seenLabels = new Set();
       const uniqueChildren = [];
+      const childQualityScore = (c) => {
+        const keyStr = String(c.key || '');
+        const isPushId = /^-[A-Za-z0-9_-]{15,}$/.test(keyStr);
+        const coMaxSum = Object.values(c.data?.co_max_marks || {}).reduce((s, v) => s + (Number(v) || 0), 0);
+        const maxStudentTotal = Math.max(0, ...Object.values(c.data?.students || {}).map(st => Number(st?.total || 0) || 0));
+        const hasConsistentMax = coMaxSum > 0 && (maxStudentTotal <= 0 || coMaxSum >= maxStudentTotal);
+        return (hasConsistentMax ? 2 : 0) + (!isPushId ? 1 : 0);
+      };
       children.sort((a, b) => {
+        const qa = childQualityScore(a);
+        const qb = childQualityScore(b);
+        if (qb !== qa) return qb - qa;
         const ta = new Date(a.data._meta?.updated_at || a.data._meta?.saved_at || 0).getTime();
         const tb = new Date(b.data._meta?.updated_at || b.data._meta?.saved_at || 0).getTime();
         return tb - ta;
@@ -2091,6 +2176,25 @@ export default function Reports() {
                 if (sEntry.overall === undefined && ms.overall !== undefined) sEntry.overall = ms.overall;
                 if (sEntry.total === undefined && ms.total !== undefined) sEntry.total = ms.total;
                 if (ms.absent) sEntry.absent = true;
+                if (!sEntry._coMax && ms._coMax && typeof ms._coMax === 'object') {
+                  sEntry._coMax = ms._coMax;
+                }
+                const qpCfg = child.data._meta?._bestQpConfig || fbByNormRef?.[normChild]?.data?._meta?._bestQpConfig;
+                if (!sEntry._coMax && ms.assignedQNo && qpCfg?.practical_eval_mode === 'per_student_q' && Array.isArray(qpCfg.assignment_config) && qpCfg.assignment_config.length > 0) {
+                  const rubricsSum = (Array.isArray(qpCfg.rubrics) ? qpCfg.rubrics : []).reduce((s, r) => s + (Number(r?.maxMarks) || 0), 0);
+                  if (rubricsSum > 0) {
+                    const qIdx = Math.max(0, Math.min(qpCfg.assignment_config.length - 1, (Number(ms.assignedQNo) || 1) - 1));
+                    const valid = (qpCfg.assignment_config[qIdx]?.mappings || []).filter(m => m?.co && /^CO\d+/i.test(String(m.co).trim()));
+                    const totalW = valid.reduce((s, m) => s + (parseInt(m?.marks, 10) || 0), 0);
+                    const computedCoMax = {};
+                    valid.forEach(m => {
+                      const coKey = String(m.co).trim().toUpperCase();
+                      const share = totalW > 0 ? Math.round(rubricsSum * ((parseInt(m?.marks, 10) || 0) / totalW)) : Math.round(rubricsSum / valid.length);
+                      computedCoMax[coKey] = (computedCoMax[coKey] || 0) + share;
+                    });
+                    if (Object.keys(computedCoMax).length > 0) sEntry._coMax = computedCoMax;
+                  }
+                }
               }
             });
           }
@@ -2217,11 +2321,47 @@ export default function Reports() {
               if (!qGroups[base]) qGroups[base] = new Set();
               String(q.co || q.CO || '').split(',').forEach(c => { if (c.trim()) qGroups[base].add(c.trim().toUpperCase()); });
             });
-            Object.values(qGroups).forEach(set => set.forEach(co => bump(co, marks)));
+            Object.values(qGroups).forEach(set => {
+              if (set.size === 0) return;
+              const share = marks / set.size;
+              set.forEach(co => bump(co, share));
+            });
           });
           (Array.isArray(qp.assignment_config) ? qp.assignment_config : []).forEach(q => {
             if (!q || typeof q !== 'object') return;
             (Array.isArray(q.mappings) ? q.mappings : []).forEach(m => bump(m?.co, parseInt(m?.marks, 10) || 0));
+          });
+          if (Array.isArray(qp.rubrics) && qp.rubrics.length > 0) {
+            const rubricsSum = qp.rubrics.reduce((s, r) => s + (Number(r?.maxMarks) || 0), 0);
+            if (qp.practical_eval_mode === 'per_student_q' && Array.isArray(qp.assignment_config) && qp.assignment_config.length > 0 && rubricsSum > 0) {
+              Object.keys(derived).forEach(k => delete derived[k]);
+              qp.assignment_config.forEach(q => {
+                const valid = (q?.mappings || []).filter(m => m?.co && /^CO\d+/i.test(String(m.co).trim()));
+                const totalW = valid.reduce((s, m) => s + (parseInt(m?.marks, 10) || 0), 0);
+                valid.forEach(m => {
+                  const coKey = String(m.co).trim().toUpperCase();
+                  const share = totalW > 0 ? Math.round(rubricsSum * ((parseInt(m?.marks, 10) || 0) / totalW)) : Math.round(rubricsSum / valid.length);
+                  derived[coKey] = Math.max(derived[coKey] || 0, share);
+                });
+              });
+            } else {
+              const rawSum = Object.values(derived).reduce((s, v) => s + v, 0);
+              if (rubricsSum > 0 && rawSum > rubricsSum) {
+                const entries = Object.entries(derived).map(([co, val]) => {
+                  const exact = (val * rubricsSum) / rawSum;
+                  const floored = Math.floor(exact);
+                  return { co, floored, rem: exact - floored };
+                });
+                let remaining = rubricsSum - entries.reduce((s, e) => s + e.floored, 0);
+                entries.sort((a, b) => b.rem - a.rem);
+                entries.forEach((e, idx) => {
+                  derived[e.co] = e.floored + (idx < remaining ? 1 : 0);
+                });
+              }
+            }
+          }
+          Object.keys(derived).forEach(co => {
+            derived[co] = Math.round(derived[co]);
           });
           return derived;
         };
@@ -2230,6 +2370,7 @@ export default function Reports() {
           if (!regs.length) return;
           // co_max_marks priority: actual QP > saved weightage > observed maxima.
           let coMax = {};
+          let matchedBestQp = null;
           if (targetCode) {
             const dispKey = normExamKey(display);
             const examRawNorm = String(g.examRaw || '').trim();
@@ -2249,6 +2390,7 @@ export default function Reports() {
               const sum = Object.values(d).reduce((a, b) => a + b, 0);
               if (sum > bestSum) { bestSum = sum; bestQp = qp; }
             });
+            matchedBestQp = bestQp;
             if (bestQp && bestSum > 0) coMax = deriveCoMaxFromQp(bestQp);
           }
           if (Object.keys(coMax).length === 0) coMax = g.weightage || {};
@@ -2296,7 +2438,21 @@ export default function Reports() {
           }
           out.push({
             key: `marks_${sanitizeKey(display)}`,
-            data: { _meta: { ...m, exam: display, exam_name: display }, students: g.students, co_max_marks: coMax },
+            data: {
+              _meta: {
+                ...m,
+                exam: display,
+                exam_name: display,
+                practical_eval_mode: m.practical_eval_mode || matchedBestQp?.practical_eval_mode || null,
+                _bestQpConfig: matchedBestQp ? {
+                  assignment_config: matchedBestQp.assignment_config,
+                  rubrics: matchedBestQp.rubrics,
+                  practical_eval_mode: matchedBestQp.practical_eval_mode
+                } : null
+              },
+              students: g.students,
+              co_max_marks: coMax
+            },
             isUniversity, isIndirect, label: display,
           });
         });
@@ -2325,25 +2481,26 @@ export default function Reports() {
       console.warn("Could not pre-fetch marks cache:", e);
     });
 
-    // Listen to root doc (legacy format)
-    const unsubRoot = onSnapshot(doc(db, 'co_attainment', coAttainmentDocId), (snapshot) => {
-      rootData = snapshot.data();
-      buildChildren();
-    }, (error) => {
-      console.error("Consolidation root doc fetch error:", error);
-    });
+    // Listen to root doc (legacy format) & exams subcollection across raw and display batch doc IDs
+    const unsubs = [];
+    candidateCoIds.forEach(docId => {
+      unsubs.push(onSnapshot(doc(db, 'co_attainment', docId), (snapshot) => {
+        rootDataById[docId] = snapshot.data();
+        buildChildren();
+      }, (error) => {
+        console.error("Consolidation root doc fetch error:", error);
+      }));
 
-    // Listen to exams subcollection (new format from MarkEntry)
-    const unsubExams = onSnapshot(collection(db, 'co_attainment', coAttainmentDocId, 'exams'), (snap) => {
-      examDocs = snap.docs;
-      buildChildren();
-    }, (error) => {
-      console.error("Consolidation exams fetch error:", error);
+      unsubs.push(onSnapshot(collection(db, 'co_attainment', docId, 'exams'), (snap) => {
+        examDocsById[docId] = snap.docs;
+        buildChildren();
+      }, (error) => {
+        console.error("Consolidation exams fetch error:", error);
+      }));
     });
 
     return () => {
-      unsubRoot();
-      unsubExams();
+      unsubs.forEach(u => u());
     };
   }, [module, programme, department, batch, academicYear, semester, extraSubject, students, ciaConfigs, section]);
 
@@ -2595,23 +2752,38 @@ export default function Reports() {
       // Compute direct cumulative internal marks and cumulative max marks per student
       const totalInternal = {};
       const totalIMax = {};
+      const perStudentIMax = {};
       const childCount = internalChildren.length;
 
       if (childCount > 0) {
         internalChildren.forEach(child => {
           const childCoMax = child.data.co_max_marks || {};
+          const isChildPerStudentQ = child.data?._meta?.practical_eval_mode === 'per_student_q';
           Object.entries(child.data.students || {}).forEach(([reg, sdata]) => {
             if (!totalInternal[reg]) totalInternal[reg] = { name: sdata.name || '' };
+            if (!perStudentIMax[reg]) perStudentIMax[reg] = {};
             Object.entries(sdata).forEach(([k, v]) => {
               if (/^CO\d+/i.test(k) && typeof v === 'number') {
-                const cMax = Number(childCoMax[k] || childCoMax[k.toUpperCase()] || 0);
+                const cMax = Number(sdata._coMax?.[k] || sdata._coMax?.[k.toUpperCase()] || childCoMax[k] || childCoMax[k.toUpperCase()] || 0);
                 const clampedV = (cMax > 0 && v > cMax) ? cMax : v;
                 totalInternal[reg][k] = (totalInternal[reg][k] || 0) + clampedV;
+                if (isChildPerStudentQ) {
+                  perStudentIMax[reg][k] = (perStudentIMax[reg][k] || 0) + cMax;
+                }
               }
             });
+            if (isChildPerStudentQ && sdata.absent) {
+              Object.entries(childCoMax).forEach(([k, v]) => {
+                if (/^CO\d+/i.test(k)) {
+                  perStudentIMax[reg][k] = (perStudentIMax[reg][k] || 0) + (Number(v) || 0);
+                }
+              });
+            }
           });
           Object.entries(child.data.co_max_marks || {}).forEach(([k, v]) => {
-            totalIMax[k] = (totalIMax[k] || 0) + Number(v || 0);
+            if (!isChildPerStudentQ) {
+              totalIMax[k] = (totalIMax[k] || 0) + Number(v || 0);
+            }
           });
         });
       }
@@ -2637,7 +2809,7 @@ export default function Reports() {
           const iv = Number(iData[k] || 0);
           const uv = Number(uData[k] || 0);
 
-          let im = Number(totalIMax[k] || 0);
+          let im = Number(totalIMax[k] || 0) + Number(perStudentIMax[reg]?.[k] || 0);
           let um = Number(uMax[k] || 0);
 
           // Safeguard: if im is missing, 0, or <= 1, or student mark exceeds im, derive true max marks
@@ -2668,7 +2840,11 @@ export default function Reports() {
       });
 
       const maxMarks = {};
-      const allCoKeys = Array.from(new Set([...Object.keys(totalIMax), ...Object.keys(uMax)]));
+      const allCoKeys = Array.from(new Set([
+        ...Object.keys(totalIMax),
+        ...internalChildren.flatMap(c => Object.keys(c.data?.co_max_marks || {})),
+        ...Object.keys(uMax)
+      ]));
       allCoKeys.forEach(k => { maxMarks[k] = 100; });
 
       return { studentTotals: result, maxMarks };
@@ -2676,11 +2852,11 @@ export default function Reports() {
 
     // view is examKey
     const pick = consolidationChildren.find(c => c.key === view);
-    if (pick) return { studentTotals: pick.data.students || {}, maxMarks: pick.data.co_max_marks || {} };
+    if (pick) return { studentTotals: pick.data.students || {}, maxMarks: pick.data.co_max_marks || {}, isPerStudentQ: pick.data?._meta?.practical_eval_mode === 'per_student_q' };
 
     // Fallback: pick first internal or first child
     const fallback = consolidationChildren.find(c => !c.isUniversity) || consolidationChildren[0];
-    if (fallback) return { studentTotals: fallback.data.students || {}, maxMarks: fallback.data.co_max_marks || {} };
+    if (fallback) return { studentTotals: fallback.data.students || {}, maxMarks: fallback.data.co_max_marks || {}, isPerStudentQ: fallback.data?._meta?.practical_eval_mode === 'per_student_q' };
 
     return null;
   }, [consolidationChildren, consolidationView, mappingPercentageSplit, mappingDirectIndirectSplit]);
@@ -2698,12 +2874,15 @@ export default function Reports() {
     coKeys.forEach(co => {
       let countGreaterEqual = 0;
       let countLess = 0;
-      const studentTotals = Object.values(consolidationData.studentTotals);
+      const allStudents = Object.values(consolidationData.studentTotals);
+      const studentTotals = consolidationData.isPerStudentQ
+        ? allStudents.filter(s => s[co] !== undefined && s[co] !== null)
+        : allStudents;
       const totalStudents = studentTotals.length;
 
       studentTotals.forEach(s => {
         const mark = s[co] || 0;
-        const maxMark = consolidationData.maxMarks[co] || 100;
+        const maxMark = Number(s._coMax?.[co] || consolidationData.maxMarks[co] || 100);
         const markPct = maxMark > 0 ? (mark / maxMark) * 100 : 0;
 
         if (markPct >= Number(mappingCutoff)) {
@@ -3052,7 +3231,11 @@ export default function Reports() {
       if (showRegNoCol) row.push(student.regNo || '');
       coKeys.forEach(k => {
         const v = sdata[k];
-        row.push(v === undefined || v === null ? '' : v);
+        if (consolidationData?.isPerStudentQ && !sdata.absent && (v === undefined || v === null || v === '')) {
+          row.push('NA');
+        } else {
+          row.push(v === undefined || v === null ? '' : v);
+        }
       });
       rows.push(row);
     });
@@ -4807,8 +4990,20 @@ export default function Reports() {
                             <td className="border border-zinc-100 px-4 py-3 text-sm text-zinc-700 font-medium">{student.name}</td>
                             {showRegNoCol && <td className="border border-zinc-100 px-4 py-3 text-sm font-mono text-zinc-600">{student.regNo}</td>}
                             {consolidationCoKeys.map(co => {
+                              const isNotApplicable = consolidationData?.isPerStudentQ && !totals.absent && (totals[co] === undefined || totals[co] === null || totals[co] === "");
+                              if (isNotApplicable) {
+                                return (
+                                  <td
+                                    key={co}
+                                    className="border border-zinc-100 px-4 py-3 text-center text-xs font-semibold text-slate-400 bg-slate-50/70"
+                                    title="Not Applicable (student was allotted a different question)"
+                                  >
+                                    NA
+                                  </td>
+                                );
+                              }
                               const rawVal = totals[co] !== undefined && totals[co] !== null && totals[co] !== "" ? Number(totals[co]) : 0;
-                              const coMax = Number(consolidationData?.maxMarks?.[co] || 100);
+                              const coMax = Number(totals._coMax?.[co] || consolidationData?.maxMarks?.[co] || 100);
                               // Clamp to coMax if rawVal exceeds coMax (safeguard against un-normalized historical saves)
                               const val = (coMax > 1 && consolidationView !== 'final' && rawVal > coMax) ? coMax : rawVal;
                               const valPct = coMax > 0 ? (val / coMax) * 100 : val;

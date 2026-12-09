@@ -604,6 +604,18 @@ export default function FeeOperations() {
   const [appPayments, setAppPayments] = useState([]);
   const [selectedHeads, setSelectedHeads] = useState([]);
   const [paymentForm, setPaymentForm] = useState({ amount: "", mode: "cash", feeHead: "", academicYear: "", remarks: "", refNo: "", paymentDate: new Date().toISOString().split("T")[0] });
+  const [paymentAccount, setPaymentAccount] = useState("76980");
+  const [examPayForm, setExamPayForm] = useState({
+    category: "ESE Exam Fee",
+    amount: "",
+    mode: "upi",
+    academicYear: "2026-2027",
+    paymentDate: new Date().toISOString().split("T")[0],
+    refNo: "",
+    remarks: "",
+    appId: "",
+    examId: "",
+  });
 
   // Receipt state
   const [receiptSearch, setReceiptSearch] = useState("");
@@ -1023,6 +1035,7 @@ export default function FeeOperations() {
   const [photocopyApps, setPhotocopyApps] = useState([]);
   const [revaluationApps, setRevaluationApps] = useState([]);
   const [reviewApps, setReviewApps] = useState([]);
+  const [eseStudentFees, setEseStudentFees] = useState([]);
   const [examCellPayments, setExamCellPayments] = useState([]);
   const [enquiriesList, setEnquiriesList] = useState([]);
   const [userLookup, setUserLookup] = useState(new Map());
@@ -1668,6 +1681,10 @@ export default function FeeOperations() {
       setExamCellPayments(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     }, err => console.warn("exam_cell_payments listener error:", err));
 
+    const uCOE6 = onSnapshot(collection(db, "ese_student_fees"), snap => {
+      setEseStudentFees(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, err => console.warn("ese_student_fees listener error:", err));
+
     const uEnq = onSnapshot(collection(db, "enquiries"), snap => {
       const enqs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       rawEnquiriesDocs = enqs;
@@ -1688,7 +1705,7 @@ export default function FeeOperations() {
     }).catch(() => { });
     return () => {
       u1(); u2(); u3(); uStudents(); uAdmissions(); uUsers(); u5(); u6(); u7(); u8(); uAudit(); uOD();
-      uCOE1(); uCOE1b(); uCOE2(); uCOE3(); uCOE4(); uCOE5(); uEnq();
+      uCOE1(); uCOE1b(); uCOE2(); uCOE3(); uCOE4(); uCOE5(); uCOE6(); uEnq();
     };
   }, []);
 
@@ -2317,6 +2334,168 @@ export default function FeeOperations() {
       setPaymentForm({ amount: "", mode: "cash", feeHead: "", academicYear: "", remarks: "", refNo: "", paymentDate: new Date().toISOString().split("T")[0] });
     } catch (err) { showToast("Error recording payment: " + err.message, "error"); }
     finally { setSaving(false); }
+  };
+
+  const handleRecordExamCellPayment = async () => {
+    if (!selectedStudent || !examPayForm.category || !examPayForm.amount || Number(examPayForm.amount) <= 0) {
+      showToast("Please select Exam Fee Category and enter a valid amount.", "error");
+      return;
+    }
+    setSaving(true);
+    try {
+      const amt = Number(examPayForm.amount);
+      const examNo = selectedStudent.regNo || selectedStudent.examNumber || selectedStudent.id;
+      const studentUid = selectedStudent.id || selectedStudent.uid || examNo;
+      const cleanStudentName = getCleanStudentName(null, selectedStudent);
+      const orderId = `EXAMMAN${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+      const catLower = examPayForm.category.toLowerCase();
+      const prefix = catLower.includes("ese")
+        ? "REC-ESE"
+        : catLower.includes("photo")
+          ? "REC-PHOTO"
+          : catLower.includes("reval")
+            ? "REC-REVAL"
+            : catLower.includes("review")
+              ? "REC-REVIEW"
+              : "REC-EXAM";
+      const receiptNo = `${prefix}-${orderId}`;
+      const pDateObj = examPayForm.paymentDate ? new Date(`${examPayForm.paymentDate}T12:00:00`) : new Date();
+      const pDate = Timestamp.fromDate(isNaN(pDateObj.getTime()) ? new Date() : pDateObj);
+      const refText = (examPayForm.refNo || examPayForm.remarks || "").trim();
+      const modeLabel = PAYMENT_MODES.find(m => m.value === examPayForm.mode)?.label || examPayForm.mode;
+
+      const examPayDoc = {
+        orderId,
+        receiptNo,
+        uid: studentUid,
+        studentId: studentUid,
+        studentUid,
+        examNumber: examNo,
+        regNo: examNo,
+        studentName: cleanStudentName,
+        studentEmail: selectedStudent.email || "",
+        programme: selectedStudent.programme || "",
+        department: selectedStudent.department || "",
+        batch: selectedStudent.batch || "",
+        category: examPayForm.category,
+        feeHead: examPayForm.category,
+        amount: amt,
+        chargedAmount: amt,
+        feeAmount: amt,
+        currency: "INR",
+        status: "SUCCESS",
+        paymentStatus: "Paid",
+        mode: examPayForm.mode,
+        paymentMode: examPayForm.mode,
+        refNo: refText,
+        remarks: examPayForm.remarks || refText,
+        academicYear: examPayForm.academicYear || "2026-2027",
+        accountNo: "76983",
+        isCoe: true,
+        isManualEntry: true,
+        paymentDate: pDate,
+        paidAt: pDate,
+        verifiedAt: Timestamp.now(),
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      };
+
+      await setDoc(doc(db, "exam_cell_payments", orderId), examPayDoc);
+
+      const nowIso = pDateObj.toISOString();
+      const electronicBill = {
+        receiptNo,
+        orderId,
+        transactionId: refText || orderId,
+        amount: amt,
+        paidAt: nowIso,
+        paymentGateway: `${modeLabel} (Exam Cell Account #76983)`,
+        paymentStatus: "Paid",
+        billAttached: true,
+      };
+      const paidDateStr = pDateObj.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+      const paidTimeStr = pDateObj.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true });
+
+      if (catLower.includes("ese")) {
+        const esePayload = {
+          ...examPayDoc,
+          ...(examPayForm.examId ? { examId: examPayForm.examId } : {}),
+          paymentStatus: "Paid",
+          status: "Paid",
+          billAttached: true,
+          transactionId: refText || orderId,
+          electronicBill,
+          paidDate: paidDateStr,
+          paidTime: paidTimeStr,
+        };
+
+        await setDoc(doc(db, "ese_fee_payments", orderId), esePayload, { merge: true });
+
+        // Update existing ese_fee_registrations doc if present, else create a manual registration doc
+        const cleanReg = String(examNo || "").trim().toLowerCase();
+        const existingEseReg = eseRegistrations.find(r => {
+          const rReg = String(r.regNo || r.examNumber || "").trim().toLowerCase();
+          const rUid = String(r.uid || r.studentUid || "").trim().toLowerCase();
+          return (cleanReg && rReg === cleanReg) || (studentUid && rUid === String(studentUid).toLowerCase());
+        });
+        const regDocId = existingEseReg?.id || `MANUAL_${examNo}_${orderId}`;
+        await setDoc(doc(db, "ese_fee_registrations", regDocId), esePayload, { merge: true });
+      } else if (catLower.includes("photo") || catLower.includes("reval") || catLower.includes("review")) {
+        const targetCol = catLower.includes("photo")
+          ? "photocopy_applications"
+          : catLower.includes("reval")
+            ? "revaluation_applications"
+            : "review_applications";
+        const appList = catLower.includes("photo")
+          ? photocopyApps
+          : catLower.includes("reval")
+            ? revaluationApps
+            : reviewApps;
+
+        const cleanReg = String(examNo || "").trim().toLowerCase();
+        const targetApp =
+          (examPayForm.appId && appList.find(a => a.id === examPayForm.appId)) ||
+          appList.find(a => {
+            const aPaid = a.paymentStatus === "Paid" || a.billAttached === true || Boolean(a.electronicBill);
+            if (aPaid) return false;
+            const aReg = String(a.regNo || a.studentRegNo || a.examNumber || "").trim().toLowerCase();
+            const aUid = String(a.studentUid || a.uid || "").trim().toLowerCase();
+            return (cleanReg && aReg === cleanReg) || (studentUid && aUid === String(studentUid).toLowerCase());
+          });
+
+        if (targetApp?.id) {
+          const curStatus = targetApp.status || "";
+          const appUpdate = {
+            orderId,
+            paymentStatus: "Paid",
+            billAttached: true,
+            transactionId: refText || orderId,
+            receiptNo,
+            paidAt: pDate,
+            electronicBill,
+            mode: examPayForm.mode,
+            refNo: refText,
+            updatedAt: Timestamp.now(),
+          };
+          if (!curStatus || curStatus === "Payment Pending" || curStatus === "Applied") {
+            appUpdate.status = "Submitted to HOD";
+          }
+          await updateDoc(doc(db, targetCol, targetApp.id), appUpdate);
+        }
+      }
+
+      const receiptRecord = {
+        ...examPayDoc,
+        items: [{ head: examPayForm.category, amount: amt }],
+      };
+      showToast(`Exam Cell (#76983) payment recorded — Receipt #${receiptNo}`);
+      setReceiptModal({ open: true, payment: receiptRecord });
+      setExamPayForm(prev => ({ ...prev, amount: "", refNo: "", remarks: "", appId: "", examId: "" }));
+    } catch (err) {
+      showToast("Error recording Exam Cell payment: " + err.message, "error");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleSmartGatewayPay = async () => {
@@ -2958,11 +3137,101 @@ export default function FeeOperations() {
     }
   };
 
-  const cancelReceipt = async (receiptId, reason) => {
+  const cancelReceipt = async (receiptRow, reason) => {
     try {
-      await updateDoc(doc(db, "fee_receipts", receiptId), { status: "cancelled", cancelledAt: Timestamp.now(), cancelReason: reason });
-      showToast("Receipt cancelled");
-    } catch (err) { showToast("Error cancelling receipt", "error"); }
+      const r = typeof receiptRow === "string" ? { id: receiptRow } : (receiptRow || {});
+      const rNo = String(r.receiptNo || "").trim();
+      const oId = String(r.orderId || r.refNo || "").trim();
+      const rawId = String(r.rawRecord?.id || r.id || "").replace(/^(?:rec_|pay_|coe_ese_|coe_ecp_)/, "").trim();
+      const cancelMeta = { status: "cancelled", cancelledAt: Timestamp.now(), cancelReason: reason };
+
+      let updatedCount = 0;
+
+      // 1. Cancel matching fee_receipts
+      const recIdsToCancel = new Set();
+      if (rawId && receipts.some(x => x.id === rawId)) recIdsToCancel.add(rawId);
+      receipts.forEach(x => {
+        if ((rNo && x.receiptNo === rNo) || (oId && x.orderId === oId)) recIdsToCancel.add(x.id);
+      });
+      for (const rid of recIdsToCancel) {
+        await updateDoc(doc(db, "fee_receipts", rid), cancelMeta);
+        updatedCount++;
+      }
+
+      // 2. Cancel matching fee_payments so the College fee head due reopens immediately
+      const payIdsToCancel = new Set();
+      if (rawId && payments.some(x => x.id === rawId)) payIdsToCancel.add(rawId);
+      payments.forEach(x => {
+        if ((rNo && x.receiptNo === rNo) || (oId && (x.orderId === oId || x.id === oId))) payIdsToCancel.add(x.id);
+      });
+      for (const pid of payIdsToCancel) {
+        await updateDoc(doc(db, "fee_payments", pid), { status: "CANCELLED", cancelledAt: Timestamp.now(), cancelReason: reason });
+        updatedCount++;
+      }
+
+      // 3. Cancel matching Exam Cell (#76983) records if applicable
+      if (r.isCoe || r.accountNo === "76983" || oId.startsWith("EXAM") || rNo.startsWith("REC-ESE-") || rNo.startsWith("REC-EXAM-")) {
+        const examCancelMeta = { status: "CANCELLED", paymentStatus: "Cancelled", billAttached: false, cancelledAt: Timestamp.now(), cancelReason: reason };
+        for (const x of (examCellPayments || [])) {
+          if ((oId && (x.orderId === oId || x.id === oId)) || (rNo && x.receiptNo === rNo)) {
+            await updateDoc(doc(db, "exam_cell_payments", x.id), examCancelMeta).catch(() => {});
+            updatedCount++;
+          }
+        }
+        for (const x of (eseFeePayments || [])) {
+          if ((oId && (x.orderId === oId || x.id === oId)) || (rNo && x.receiptNo === rNo)) {
+            await updateDoc(doc(db, "ese_fee_payments", x.id), examCancelMeta).catch(() => {});
+            updatedCount++;
+          }
+        }
+        for (const x of (eseRegistrations || [])) {
+          if ((oId && (x.orderId === oId || x.id === oId)) || (rNo && x.receiptNo === rNo)) {
+            await updateDoc(doc(db, "ese_fee_registrations", x.id), examCancelMeta).catch(() => {});
+            updatedCount++;
+          }
+        }
+      }
+
+      // 4. Cancel matching Admission Enquiry / Application Fee (enquiries collection)
+      if (r.isApplicationFee || rNo.startsWith("REC-APP-") || r.enqDocId) {
+        const targetEnq =
+          (r.enqDocId && enquiriesList.find(e => e.id === r.enqDocId)) ||
+          enquiriesList.find(e => {
+            const eId = String(e.enquiryId || e.id || "").replace(/[^A-Za-z0-9]/g, "");
+            return eId && rNo.includes(eId);
+          });
+        if (targetEnq?.id) {
+          if (Array.isArray(targetEnq.payments) && targetEnq.payments.length > 0) {
+            const idx = typeof r.enqPayIdx === "number"
+              ? r.enqPayIdx
+              : targetEnq.payments.findIndex((p, i) => {
+                  const eId = String(targetEnq.enquiryId || targetEnq.id || "").replace(/[^A-Za-z0-9]/g, "");
+                  const candRec = p.receiptNo || `REC-APP-${eId}-${i + 1}`;
+                  return candRec === rNo;
+                });
+            if (idx >= 0 && targetEnq.payments[idx]) {
+              const nextPayments = targetEnq.payments.map((p, i) =>
+                i === idx ? { ...p, status: "cancelled", cancelledAt: Timestamp.now(), cancelReason: reason } : p
+              );
+              await updateDoc(doc(db, "enquiries", targetEnq.id), { payments: nextPayments });
+              updatedCount++;
+            }
+          } else if (targetEnq.feeAmount) {
+            await updateDoc(doc(db, "enquiries", targetEnq.id), {
+              feeAmount: 0,
+              feeStatus: "cancelled",
+              cancelReason: reason,
+            });
+            updatedCount++;
+          }
+        }
+      }
+
+      showToast(updatedCount > 0 ? "Receipt & payment cancelled — fee head due reopened." : "Receipt cancelled.");
+    } catch (err) {
+      console.error("Error cancelling receipt:", err);
+      showToast("Error cancelling receipt", "error");
+    }
   };
 
   const handleSaveTransportStage = async () => {
@@ -3950,11 +4219,43 @@ export default function FeeOperations() {
       return true;
     });
 
+    const examCellHistoryItems = [];
+    const seenExamOrderIds = new Set();
+    const pushExamHistory = (rec, defaultHead) => {
+      if (!matchesStudent(rec)) return;
+      const st = String(rec.paymentStatus || rec.status || rec.hdfcStatus || "").toLowerCase();
+      const isPaid = ["paid", "success", "successful", "charged", "completed"].includes(st) || rec.billAttached === true || Boolean(rec.receiptNo);
+      if (!isPaid) return;
+      const amt = Number(rec.feeAmount || rec.amount || rec.chargedAmount || 0);
+      if (amt <= 0) return;
+      const oid = String(rec.orderId || rec.id || "").trim().toLowerCase();
+      if (oid && seenExamOrderIds.has(oid)) return;
+      if (oid) seenExamOrderIds.add(oid);
+      examCellHistoryItems.push({
+        ...rec,
+        amount: amt,
+        feeHead: rec.category || rec.feeHead || defaultHead,
+        accountNo: "76983",
+        isCoe: true,
+        receiptNo: rec.receiptNo || (rec.orderId ? `REC-ESE-${rec.orderId}` : `REC-EXAM-${rec.id}`),
+      });
+    };
+    (examCellPayments || []).forEach(p => pushExamHistory(p, "Exam Cell Fee"));
+    (eseFeePayments || []).forEach(p => pushExamHistory(p, "ESE Exam Fee"));
+    (eseRegistrations || []).forEach(p => pushExamHistory(p, "ESE Exam Fee"));
+
     const allStudentPayments = [...studentPayments, ...appPayments].sort((a, b) => {
       const getTS = (p) => {
         const isGw = p.isOnline || (p.mode || "").toLowerCase().includes("gateway") || Boolean(p.hdfcOrderId);
         return (isGw && p.createdAt) ? p.createdAt : (p.paymentDate || p.createdAt || p.verifiedAt || 0);
       };
+      const da = getTS(a).toDate ? getTS(a).toDate() : new Date(getTS(a));
+      const dbVal = getTS(b).toDate ? getTS(b).toDate() : new Date(getTS(b));
+      return dbVal - da;
+    });
+
+    examCellHistoryItems.sort((a, b) => {
+      const getTS = (p) => p.paidAt || p.paymentDate || p.createdAt || p.verifiedAt || 0;
       const da = getTS(a).toDate ? getTS(a).toDate() : new Date(getTS(a));
       const dbVal = getTS(b).toDate ? getTS(b).toDate() : new Date(getTS(b));
       return dbVal - da;
@@ -4068,6 +4369,7 @@ export default function FeeOperations() {
       studentPayments,
       appPayments,
       allStudentPayments,
+      examCellHistoryItems,
       activeAy,
       currentFees,
       currentOutstanding,
@@ -4080,7 +4382,129 @@ export default function FeeOperations() {
       pendingStudentPayments,
       headBreakdown: sortedBreakdown
     };
-  }, [selectedStudent, selectedStudentQuota, selectedStudentCategory, selectedStudentStage, transportStages, feeConfigs, payments, receipts, appPayments, openingDues, semesterConfigs, concessions]);
+  }, [selectedStudent, selectedStudentQuota, selectedStudentCategory, selectedStudentStage, transportStages, feeConfigs, payments, receipts, appPayments, openingDues, semesterConfigs, concessions, examCellPayments, eseFeePayments, eseRegistrations]);
+
+  const examCellFeeDetails = useMemo(() => {
+    if (!selectedStudent) return null;
+    const cleanReg = String(selectedStudent.regNo || selectedStudent.examNumber || "").trim().toLowerCase();
+    const sUid = String(selectedStudent.id || selectedStudent.uid || "").trim().toLowerCase();
+    const sEmail = String(selectedStudent.email || "").trim().toLowerCase();
+
+    const matchesStu = (rec) => {
+      if (!rec) return false;
+      const rReg = String(rec.regNo || rec.studentRegNo || rec.registerNumber || rec.examNumber || "").trim().toLowerCase();
+      const rUid = String(rec.studentUid || rec.uid || rec.userId || rec.studentId || "").trim().toLowerCase();
+      const rEmail = String(rec.email || rec.studentEmail || "").trim().toLowerCase();
+      const rId = String(rec.id || "").toLowerCase();
+      return (
+        (cleanReg && (rReg === cleanReg || rId.endsWith(cleanReg))) ||
+        (sUid && (rUid === sUid || rId.includes(sUid))) ||
+        (sEmail && rEmail === sEmail)
+      );
+    };
+
+    const isPaidRec = (rec) => {
+      const st = String(rec.paymentStatus || rec.status || rec.hdfcStatus || "").toLowerCase();
+      return ["paid", "success", "successful", "charged", "completed"].includes(st) || rec.billAttached === true || Boolean(rec.receiptNo) || Boolean(rec.paidAt);
+    };
+
+    const items = [];
+
+    // 1. ESE Exam Fee allocation from ese_student_fees
+    let allocatedEseFee = null;
+    let eseDoc = null;
+    for (const d of (eseStudentFees || [])) {
+      const feesMap = d.fees || {};
+      for (const [k, v] of Object.entries(feesMap)) {
+        if (cleanReg && String(k).trim().toLowerCase() === cleanReg && v !== undefined && v !== null && v !== "") {
+          allocatedEseFee = Number(v);
+          eseDoc = d;
+          break;
+        }
+      }
+      if (allocatedEseFee !== null) break;
+      if (Array.isArray(d.students)) {
+        const entry = d.students.find(st => cleanReg && String(st.reg || st.regNo || "").trim().toLowerCase() === cleanReg);
+        if (entry && entry.fee !== undefined && entry.fee !== null && entry.fee !== "") {
+          allocatedEseFee = Number(entry.fee);
+          eseDoc = d;
+          break;
+        }
+      }
+    }
+
+    // Paid ESE Exam Fee records
+    const esePaidMap = new Map();
+    [...(eseRegistrations || []), ...(eseFeePayments || []), ...(examCellPayments || []).filter(p => (p.category || p.feeHead || "").toLowerCase().includes("ese"))].forEach(rec => {
+      if (!matchesStu(rec) || !isPaidRec(rec)) return;
+      const amt = Number(rec.feeAmount || rec.amount || rec.chargedAmount || 0);
+      if (amt <= 0) return;
+      const key = String(rec.orderId || rec.receiptNo || rec.id).toLowerCase();
+      if (!esePaidMap.has(key)) esePaidMap.set(key, amt);
+    });
+    const esePaidTotal = Array.from(esePaidMap.values()).reduce((s, v) => s + v, 0);
+
+    if (allocatedEseFee !== null || esePaidTotal > 0) {
+      const grossAmt = allocatedEseFee !== null ? allocatedEseFee : esePaidTotal;
+      items.push({
+        id: "ese_exam_fee",
+        category: "ESE Exam Fee",
+        academicYear: eseDoc?.academicYear || "2026-2027",
+        semester: eseDoc?.examName || eseDoc?.semester || "ESE",
+        examId: eseDoc?.examId || "",
+        amount: grossAmt,
+        paid: Math.min(grossAmt, esePaidTotal),
+        due: Math.max(0, grossAmt - esePaidTotal),
+      });
+    }
+
+    // 2. Photocopy, Revaluation & Review Applications
+    const pushAppRows = (apps, categoryName, defaultUnitFee) => {
+      (apps || []).forEach(app => {
+        if (!matchesStu(app)) return;
+        const amt = Number(app.feeAmount || app.amount || ((app.subjectCount || app.subjects?.length || 1) * defaultUnitFee));
+        if (amt <= 0) return;
+        const paid = isPaidRec(app) ? amt : 0;
+        items.push({
+          id: `${categoryName}_${app.id}`,
+          appId: app.id,
+          category: categoryName,
+          academicYear: app.academicYear || "2026-2027",
+          semester: `${app.subjectCount || app.subjects?.length || 1} Subj`,
+          amount: amt,
+          paid,
+          due: Math.max(0, amt - paid),
+        });
+      });
+    };
+    pushAppRows(photocopyApps, "Photocopy Fee", 350);
+    pushAppRows(revaluationApps, "Revaluation Fee", 450);
+    pushAppRows(reviewApps, "Review Fee", 3000);
+
+    // 3. Any other paid Exam Cell payments (Other Exam Fee, etc.)
+    (examCellPayments || []).forEach(p => {
+      if (!matchesStu(p) || !isPaidRec(p)) return;
+      const cat = String(p.category || p.feeHead || "Other Exam Fee");
+      const cl = cat.toLowerCase();
+      if (cl.includes("ese") || cl.includes("photo") || cl.includes("reval") || cl.includes("review")) return;
+      const amt = Number(p.amount || p.chargedAmount || 0);
+      if (amt <= 0) return;
+      items.push({
+        id: `other_exam_${p.id}`,
+        category: cat,
+        academicYear: p.academicYear || "2026-2027",
+        semester: "Exam Cell",
+        amount: amt,
+        paid: amt,
+        due: 0,
+      });
+    });
+
+    const totalFee = items.reduce((s, it) => s + it.amount, 0);
+    const totalPaid = items.reduce((s, it) => s + it.paid, 0);
+    const totalDue = items.reduce((s, it) => s + it.due, 0);
+    return { items, totalFee, totalPaid, totalDue };
+  }, [selectedStudent, eseStudentFees, eseRegistrations, eseFeePayments, examCellPayments, photocopyApps, revaluationApps, reviewApps]);
 
   const maxPayableAmount = useMemo(() => {
     if (selectedHeads.length > 0) {
@@ -5024,8 +5448,12 @@ export default function FeeOperations() {
         const ay = getPaymentAuditAcademicYear({ paymentDate, createdAt: paymentDate, academicYear: enq.academicYear }, feeAuditRanges) || "2026-2027";
         const studentName = enq.studentName || `${enq.firstName || ""} ${enq.lastName || ""}`.trim() || "Student";
 
+        const isCancelledEnqPay = String(p.status || "").toLowerCase() === "cancelled";
+
         enquiryItems.push({
           id: payDocId,
+          enqDocId: enq.id,
+          enqPayIdx: idx,
           receiptNo,
           studentId: enqId,
           studentName,
@@ -5038,10 +5466,10 @@ export default function FeeOperations() {
           mode: displayMode,
           rawMode: rawMode,
           amount: amt,
-          status: "active",
+          status: isCancelledEnqPay ? "cancelled" : "active",
           paymentDate,
           academicYear: ay,
-          isOnline: rawMode === "pay_online" || rawMode === "online" || rawMode === "gateway",
+          isOnline: rawMode === "gateway",
           isCoe: false,
           isApplicationFee: true,
           accountNo: "76980",
@@ -6534,6 +6962,30 @@ export default function FeeOperations() {
                   {studentFeeDetails ? (
                     <>
                       {/* Fee Summary Cards */}
+                      {paymentAccount === "76983" && examCellFeeDetails ? (
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
+                          <div className="bg-white rounded-2xl shadow-sm border border-indigo-200 p-3.5 text-center">
+                            <p className="text-[10px] text-indigo-500 uppercase font-bold tracking-wider">Total Exam Cell Fee</p>
+                            <p className="text-xl font-black text-zinc-800 mt-1">₹{examCellFeeDetails.totalFee.toLocaleString()}</p>
+                            <p className="text-[10px] text-zinc-400 font-semibold mt-0.5">Account #76983</p>
+                          </div>
+                          <div className="bg-white rounded-2xl shadow-sm border border-emerald-200 p-3.5 text-center">
+                            <p className="text-[10px] text-emerald-500 uppercase font-bold tracking-wider">Exam Paid So Far</p>
+                            <p className="text-xl font-black text-emerald-600 mt-1">₹{examCellFeeDetails.totalPaid.toLocaleString()}</p>
+                            <p className="text-[10px] text-emerald-600/70 font-semibold mt-0.5">Verified</p>
+                          </div>
+                          <div className="bg-white rounded-2xl shadow-sm border-2 border-red-300 bg-red-50/20 p-3.5 text-center">
+                            <p className="text-[10px] text-red-600 uppercase font-bold tracking-wider">Exam Cell Due</p>
+                            <p className="text-xl font-black text-red-600 mt-1">₹{examCellFeeDetails.totalDue.toLocaleString()}</p>
+                            <p className="text-[10px] text-red-500 font-semibold mt-0.5">Pending Exam Fees</p>
+                          </div>
+                          <div className="bg-white rounded-2xl shadow-sm border border-indigo-200 bg-indigo-50/20 p-3.5 text-center">
+                            <p className="text-[10px] text-indigo-600 uppercase font-bold tracking-wider">Exam Items</p>
+                            <p className="text-xl font-black text-indigo-700 mt-1">{examCellFeeDetails.items.length}</p>
+                            <p className="text-[10px] text-indigo-600/70 font-semibold mt-0.5">ESE / Photocopy / Reval</p>
+                          </div>
+                        </div>
+                      ) : (
                       <div className={`grid grid-cols-2 ${studentFeeDetails.totalConcessions > 0 ? 'md:grid-cols-5' : 'md:grid-cols-4'} gap-3.5`}>
                         <div className="bg-white rounded-2xl shadow-sm border border-zinc-200 p-3.5 text-center">
                           <p className="text-[10px] text-zinc-400 uppercase font-bold tracking-wider">Total Degree Fee</p>
@@ -6563,6 +7015,7 @@ export default function FeeOperations() {
                           <p className="text-[10px] text-amber-600/70 font-semibold mt-0.5">All Years Total</p>
                         </div>
                       </div>
+                      )}
 
                       {/* Concession Details Strip if Present */}
                       {studentFeeDetails.totalConcessions > 0 && (
@@ -6647,7 +7100,86 @@ export default function FeeOperations() {
                       )}
 
                       {/* Fee Head Breakdown */}
-                      {groupedStudentFees.length > 0 && (
+                      {paymentAccount === "76983" ? (
+                        <div className="bg-white rounded-2xl shadow-sm border border-indigo-200 overflow-hidden">
+                          <div className="px-5 py-3 bg-indigo-50/60 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="font-bold text-xs text-indigo-900 uppercase tracking-wider">Exam Cell Fee Head Breakdown (#76983)</h4>
+                            <span className="text-[11px] font-bold text-indigo-700">Click checkbox on any unpaid row to auto-fill below</span>
+                          </div>
+                          <table className="w-full text-sm border-collapse">
+                            <thead>
+                              <tr className="border-b border-zinc-200 bg-zinc-50/60 text-slate-400">
+                                <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-zinc-200">Academic Year</th>
+                                <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-zinc-200">Exam / Details</th>
+                                <th className="px-4 py-3 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest border border-zinc-200">Fee Category</th>
+                                <th className="px-4 py-3 text-right text-[10px] font-black text-slate-400 uppercase tracking-widest border border-zinc-200">Amount</th>
+                                <th className="px-3 py-3 text-center text-[10px] font-black text-slate-400 uppercase tracking-widest border border-zinc-200 w-16">Action</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {!examCellFeeDetails || examCellFeeDetails.items.length === 0 ? (
+                                <tr>
+                                  <td colSpan={5} className="px-4 py-6 text-center text-xs text-zinc-400 border border-zinc-200">
+                                    No Exam Cell fee allocations or pending applications found for this student. You can still record a manual Exam Cell payment below.
+                                  </td>
+                                </tr>
+                              ) : (
+                                examCellFeeDetails.items.map((item) => {
+                                  const isSelectedRow =
+                                    item.due > 0 &&
+                                    examPayForm.category === item.category &&
+                                    Number(examPayForm.amount) === item.due;
+                                  return (
+                                    <tr key={item.id} className="hover:bg-slate-50 transition-colors">
+                                      <td className="px-4 py-3 text-xs font-bold text-zinc-600 border border-zinc-200">{item.academicYear}</td>
+                                      <td className="px-4 py-3 text-xs font-bold text-zinc-600 border border-zinc-200">{item.semester}</td>
+                                      <td className="px-4 py-3 text-sm font-bold text-zinc-700 border border-zinc-200">{item.category}</td>
+                                      <td className="px-4 py-3 text-right text-sm font-black border border-zinc-200 text-zinc-700">
+                                        {item.due === 0 ? (
+                                          <div className="flex flex-col items-end gap-0.5">
+                                            <span className="font-black text-[#120c7a]">₹{item.amount.toLocaleString()}</span>
+                                            <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-200">Paid</span>
+                                          </div>
+                                        ) : item.paid > 0 ? (
+                                          <div className="flex flex-col items-end gap-0.5">
+                                            <span className="font-black text-amber-600">₹{item.due.toLocaleString()} <span className="text-[9px] font-bold uppercase">Due</span></span>
+                                            <span className="text-[10px] font-semibold text-zinc-400">Total: ₹{item.amount.toLocaleString()} (Paid: ₹{item.paid.toLocaleString()})</span>
+                                          </div>
+                                        ) : (
+                                          <span className="font-black text-amber-600">₹{item.due.toLocaleString()} <span className="text-[9px] font-bold uppercase">Due</span></span>
+                                        )}
+                                      </td>
+                                      <td className="px-3 py-3 text-center border border-zinc-200">
+                                        {item.due > 0 && (
+                                          <input
+                                            type="checkbox"
+                                            checked={isSelectedRow}
+                                            onChange={() => {
+                                              if (isSelectedRow) {
+                                                setExamPayForm(prev => ({ ...prev, amount: "", appId: "", examId: "" }));
+                                              } else {
+                                                setExamPayForm(prev => ({
+                                                  ...prev,
+                                                  category: item.category,
+                                                  amount: String(item.due),
+                                                  academicYear: item.academicYear || prev.academicYear,
+                                                  appId: item.appId || "",
+                                                  examId: item.examId || "",
+                                                }));
+                                              }
+                                            }}
+                                            className="w-4 h-4 text-indigo-700 rounded border-zinc-300 focus:ring-indigo-700 cursor-pointer"
+                                          />
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      ) : groupedStudentFees.length > 0 && (
                         <div className="bg-white rounded-2xl shadow-sm border border-zinc-200 overflow-hidden">
                           <div className="px-5 py-3 bg-zinc-50 border-b border-zinc-200 flex flex-wrap items-center justify-between gap-2">
                             <h4 className="font-bold text-xs text-zinc-600 uppercase tracking-wider">Fee Head Breakdown</h4>
@@ -6842,10 +7374,126 @@ export default function FeeOperations() {
                       )}
 
                       {/* Record Payment */}
-                      {studentFeeDetails.outstanding > 0 && (
-                        <div className="bg-white rounded-2xl shadow-sm border border-zinc-200 p-5">
-                          <h4 className="font-bold text-sm text-zinc-700 mb-4 flex items-center gap-2"><IndianRupee size={16} /> Record Payment</h4>
-                          <div className="grid grid-cols-2 gap-3">
+                      <div className="bg-white rounded-2xl shadow-sm border border-zinc-200 p-5">
+                        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                          <h4 className="font-bold text-sm text-zinc-700 flex items-center gap-2"><IndianRupee size={16} /> Record Payment</h4>
+                          <div className="flex items-center gap-1.5 bg-zinc-100 p-1 rounded-xl border border-zinc-200">
+                            <button
+                              type="button"
+                              onClick={() => setPaymentAccount("76980")}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${paymentAccount === "76980" ? "bg-[#120c7a] text-white shadow-sm" : "text-zinc-600 hover:text-zinc-900"}`}
+                            >
+                              College Account (#76980)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPaymentAccount("76983")}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${paymentAccount === "76983" ? "bg-indigo-700 text-white shadow-sm" : "text-zinc-600 hover:text-zinc-900"}`}
+                            >
+                              Exam Cell Account (#76983)
+                            </button>
+                          </div>
+                        </div>
+
+                        {paymentAccount === "76983" ? (
+                          <div className="space-y-3">
+                            <div className="p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-200 text-xs text-indigo-900 font-medium">
+                              Manual Counter / UPI Entry for <strong>Exam Cell Account (#76983)</strong> — generates an Official Receipt &amp; updates Student ESE / Exam Cell status immediately.
+                            </div>
+                            <div className="grid grid-cols-2 gap-3">
+                              <div>
+                                <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Exam Fee Category *</label>
+                                <select
+                                  value={examPayForm.category}
+                                  onChange={e => setExamPayForm({ ...examPayForm, category: e.target.value })}
+                                  className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-indigo-100 focus:border-indigo-700 text-sm font-medium"
+                                >
+                                  <option value="ESE Exam Fee">ESE Exam Fee</option>
+                                  <option value="Photocopy Fee">Photocopy Fee</option>
+                                  <option value="Revaluation Fee">Revaluation Fee</option>
+                                  <option value="Review Fee">Review Fee</option>
+                                  <option value="Other Exam Fee">Other Exam Fee</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Academic Year</label>
+                                <input
+                                  type="text"
+                                  value={examPayForm.academicYear}
+                                  onChange={e => setExamPayForm({ ...examPayForm, academicYear: e.target.value })}
+                                  placeholder="2026-2027"
+                                  className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-indigo-100 focus:border-indigo-700 text-sm font-medium"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Amount (₹) *</label>
+                                <div className="relative">
+                                  <IndianRupee size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+                                  <input
+                                    type="number"
+                                    min="1"
+                                    value={examPayForm.amount}
+                                    onChange={e => setExamPayForm({ ...examPayForm, amount: e.target.value })}
+                                    placeholder="e.g. 3400"
+                                    className="w-full pl-8 pr-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-indigo-100 focus:border-indigo-700 text-sm font-medium"
+                                  />
+                                </div>
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Payment Mode *</label>
+                                <select
+                                  value={examPayForm.mode}
+                                  onChange={e => setExamPayForm({ ...examPayForm, mode: e.target.value })}
+                                  className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-indigo-100 focus:border-indigo-700 text-sm font-medium"
+                                >
+                                  {PAYMENT_MODES.filter(m => m.value !== "gateway").map(m => (
+                                    <option key={m.value} value={m.value}>{m.icon} {m.label}</option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Payment Date</label>
+                                <input
+                                  type="date"
+                                  value={examPayForm.paymentDate}
+                                  onChange={e => setExamPayForm({ ...examPayForm, paymentDate: e.target.value })}
+                                  className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-indigo-100 focus:border-indigo-700 text-sm font-medium"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">UPI Ref / UTR / Remarks</label>
+                                <input
+                                  type="text"
+                                  value={examPayForm.refNo}
+                                  onChange={e => setExamPayForm({ ...examPayForm, refNo: e.target.value, remarks: e.target.value })}
+                                  placeholder="UPI ref no, DD no, Cash remarks..."
+                                  className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl outline-none focus:ring-4 focus:ring-indigo-100 focus:border-indigo-700 text-sm font-medium"
+                                />
+                              </div>
+                            </div>
+                            <button
+                              onClick={handleRecordExamCellPayment}
+                              disabled={saving || !examPayForm.amount || Number(examPayForm.amount) <= 0 || !examPayForm.category}
+                              className="w-full mt-2 py-3 bg-indigo-700 text-white text-sm font-bold rounded-xl hover:bg-indigo-800 disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-lg shadow-indigo-700/20"
+                            >
+                              {saving ? <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-white" /> : <CheckCircle2 size={18} />}
+                              Record Exam Cell (#76983) Payment &amp; Generate Receipt
+                            </button>
+                          </div>
+                        ) : studentFeeDetails.outstanding <= 0 ? (
+                          <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold">All College Account (#76980) dues are cleared for this student.</span>
+                            <button
+                              type="button"
+                              onClick={() => setPaymentAccount("76983")}
+                              className="px-3 py-1.5 rounded-lg bg-indigo-700 text-white font-bold text-xs hover:bg-indigo-800"
+                            >
+                              Switch to Exam Cell (#76983) →
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="grid grid-cols-2 gap-3">
                             <div>
                               <label className="text-[10px] font-bold text-zinc-400 uppercase block mb-1">Academic Year</label>
                               <select value={paymentForm.academicYear} onChange={e => setPaymentForm({ ...paymentForm, academicYear: e.target.value, feeHead: "", amount: "" })}
@@ -6965,15 +7613,23 @@ export default function FeeOperations() {
                               Record Payment & Generate Receipt
                             </button>
                           )}
-                        </div>
-                      )}
+                          </>
+                        )}
+                      </div>
 
-                      {/* Payment History */}
-                      {(studentFeeDetails.allStudentPayments || studentFeeDetails.studentPayments).length > 0 && (
+                      {/* Payment History (strictly isolated by selected Account #76980 vs #76983) */}
+                      {(() => {
+                        const activeHistoryList = paymentAccount === "76983"
+                          ? (studentFeeDetails.examCellHistoryItems || [])
+                          : (studentFeeDetails.allStudentPayments || studentFeeDetails.studentPayments || []);
+                        if (activeHistoryList.length === 0) return null;
+                        return (
                         <div className="bg-white rounded-2xl shadow-sm border border-zinc-200 overflow-hidden">
                           <div className="px-5 py-3 bg-zinc-50 border-b border-zinc-200 flex flex-wrap items-center justify-between gap-2">
-                            <h4 className="font-bold text-xs text-zinc-600 uppercase tracking-wider">Payment History ({(studentFeeDetails.allStudentPayments || studentFeeDetails.studentPayments).length})</h4>
-                            {selectedHistoryPayments.length > 0 && (
+                            <h4 className="font-bold text-xs text-zinc-600 uppercase tracking-wider">
+                              {paymentAccount === "76983" ? `Exam Cell (#76983) Payment History (${activeHistoryList.length})` : `Payment History (${activeHistoryList.length})`}
+                            </h4>
+                            {paymentAccount !== "76983" && selectedHistoryPayments.length > 0 && (
                               <button
                                 type="button"
                                 onClick={handlePrintConsolidatedHistory}
@@ -6992,8 +7648,8 @@ export default function FeeOperations() {
                                   <input
                                     type="checkbox"
                                     checked={
-                                      (studentFeeDetails.allStudentPayments || studentFeeDetails.studentPayments).filter(isSuccessfulPayment).length > 0 &&
-                                      selectedHistoryPayments.length === (studentFeeDetails.allStudentPayments || studentFeeDetails.studentPayments).filter(isSuccessfulPayment).length
+                                      activeHistoryList.filter(isSuccessfulPayment).length > 0 &&
+                                      selectedHistoryPayments.length === activeHistoryList.filter(isSuccessfulPayment).length
                                     }
                                     onChange={(e) => handleSelectAllHistoryPayments(e.target.checked)}
                                     className="w-4 h-4 text-[#120c7a] rounded border-zinc-300 focus:ring-2 focus:ring-blue-500 cursor-pointer accent-[#120c7a]"
@@ -7009,14 +7665,13 @@ export default function FeeOperations() {
                               </tr>
                             </thead>
                             <tbody>
-                              {(studentFeeDetails.allStudentPayments || studentFeeDetails.studentPayments).map((p, i) => {
+                              {activeHistoryList.map((p, i) => {
                                 const pKey = p.id || p.orderId || p.receiptNo;
                                 const isPaid = isSuccessfulPayment(p);
-                                const isNetkampus = Boolean(
+                                const isNetkampus = !p.isManualEntry && !p.isCoe && p.accountNo !== "76983" && Boolean(
                                   p.isLegacySettlement ||
                                   p.settlementSource === "Netkampus" ||
-                                  (p.mode || "").toLowerCase().includes("netkampus") ||
-                                  (p.remarks || "").toLowerCase().includes("netkampus")
+                                  (p.mode || "").toLowerCase().includes("netkampus")
                                 );
                                 return (
                                   <tr key={p.id || i} className="border-b border-zinc-50 hover:bg-zinc-50/50">
@@ -7121,9 +7776,10 @@ export default function FeeOperations() {
                             </tbody>
                           </table>
                         </div>
-                      )}
+                        );
+                      })()}
 
-                      {studentFeeDetails.outstanding === 0 && studentFeeDetails.totalFees > 0 && (
+                      {paymentAccount !== "76983" && studentFeeDetails.outstanding === 0 && studentFeeDetails.totalFees > 0 && (
                         <div className="bg-emerald-50 rounded-2xl border border-emerald-200 p-6 text-center">
                           <CheckCircle2 size={32} className="mx-auto text-emerald-500 mb-2" />
                           <p className="text-sm font-bold text-emerald-700">All fees paid for this student</p>
@@ -7264,7 +7920,7 @@ export default function FeeOperations() {
                             </button>
                             {!r.isOnline && r.status !== 'cancelled' && (
                               <button
-                                onClick={() => { const reason = prompt("Reason for cancellation:"); if (reason) cancelReceipt(r.id, reason); }}
+                                onClick={() => { const reason = prompt("Reason for cancellation:"); if (reason) cancelReceipt(r, reason); }}
                                 className="p-1.5 hover:bg-red-50 rounded-lg text-zinc-400 hover:text-red-600"
                                 title="Cancel Receipt"
                               >

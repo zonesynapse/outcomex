@@ -197,6 +197,10 @@ const extractStudentMarkTotal = (s) => {
 
 const computeQpMaxMarks = (qp) => {
   if (!qp || typeof qp !== "object") return 0;
+  if (Array.isArray(qp.rubrics) && qp.rubrics.length > 0) {
+    const rSum = qp.rubrics.reduce((s, r) => s + (Number(r?.maxMarks) || 0), 0);
+    if (rSum > 0) return rSum;
+  }
   if (Number(qp.totalMarks || qp.total_marks || qp.maxMarks || 0) > 0) {
     return Number(qp.totalMarks || qp.total_marks || qp.maxMarks);
   }
